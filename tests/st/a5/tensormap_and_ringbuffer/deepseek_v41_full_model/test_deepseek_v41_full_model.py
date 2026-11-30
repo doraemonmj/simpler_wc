@@ -36,10 +36,22 @@ def first_difference(reference, tokens):
     return None
 
 
-def test_deepseek_v41_full_model(st_device_ids, tmp_path):
+def test_deepseek_v41_full_model(st_device_ids, tmp_path, monkeypatch):
     case_dir = Path(__file__).resolve().parent
     case = json.loads((case_dir / "case.json").read_text())
-    output = Path(os.environ.get("DSV41_REPORT_DIR", tmp_path)).resolve()
+    mode = os.environ.get("DSV41_SKIP_GOLDEN", "0")
+    assert mode in {"0", "1"}, f"Invalid DSV41_SKIP_GOLDEN={mode!r}"
+    if mode == "0" and os.environ.get("DSV41_WEIGHT_SOURCE") == "random":
+        pytest.fail(
+            "This case only has real-checkpoint golden tokens. A reference for the same random fixture is required."
+        )
+    runtime = case_dir.parent.name
+    if build_root := os.environ.get("DSV41_BUILD_ROOT"):
+        monkeypatch.setenv("DSV41_BUILD_OUTPUT", str(Path(build_root) / runtime))
+    if report_root := os.environ.get("DSV41_REPORT_ROOT"):
+        output = Path(report_root) / runtime
+    else:
+        output = Path(os.environ.get("DSV41_REPORT_DIR", tmp_path)).resolve()
     output.mkdir(parents=True, exist_ok=True)
     log = output / "generate.log"
     report_file = output / "result.json"
@@ -69,17 +81,20 @@ def test_deepseek_v41_full_model(st_device_ids, tmp_path):
     steps = [json.loads(event) for event in re.findall(r"^CED_GENERATION_STEP (.+)$", events, re.MULTILINE)]
     rows = []
     for expected, actual in zip(case["cases"], report["cases"]):
-        rows.append(
-            {
-                "rank": expected["rank"],
-                "prompt_matched": actual["prompt"] == expected["prompt"],
-                "answer_matched": re.search(expected["answer_regex"], actual["text"], re.IGNORECASE) is not None,
-                "generated_tokens": len(actual["token_ids"]),
-                "eos_reached": actual["eos_reached"],
-                "expected_eos": expected["eos_reached"],
-                "first_token_difference": first_difference(expected["reference_tokens"], actual["token_ids"]),
-            }
-        )
+        row = {
+            "rank": expected["rank"],
+            "prompt_matched": actual["prompt"] == expected["prompt"],
+            "generated_tokens": len(actual["token_ids"]),
+            "eos_reached": actual["eos_reached"],
+        }
+        if mode == "0":
+            assert expected.get("reference_tokens"), f"Missing golden tokens for rank {row['rank']}"
+            row.update(
+                answer_matched=re.search(expected["answer_regex"], actual["text"], re.IGNORECASE) is not None,
+                expected_eos=expected["eos_reached"],
+                first_token_difference=first_difference(expected["reference_tokens"], actual["token_ids"]),
+            )
+        rows.append(row)
     decode_ms = [step["seconds"] * 1000 for step in steps[1:]]
     prefill_log = events.rpartition("CED_RANK_WEIGHTS_READY")[2].partition("PREFILL_CHUNK_COMPLETE")[0]
     prefill_ns = re.findall(r"\bdepth=0 name=chip\.run ts=\d+ dur=(\d+)", prefill_log)
@@ -105,8 +120,10 @@ def test_deepseek_v41_full_model(st_device_ids, tmp_path):
     (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     assert handoff, "Expected completed prefill and at least two decode steps using the same request state"
     for row in rows:
-        assert row["prompt_matched"] and row["answer_matched"] and row["generated_tokens"], (
-            f"Unexpected token output for rank {row['rank']}"
-        )
-        if row["expected_eos"]:
-            assert row["eos_reached"], f"Rank {row['rank']} did not generate EOS"
+        assert row["prompt_matched"] and row["generated_tokens"], f"Unexpected generation for rank {row['rank']}"
+        if mode == "0":
+            assert row["first_token_difference"] is None, (
+                f"Rank {row['rank']} golden mismatch: {row['first_token_difference']}"
+            )
+            assert row["answer_matched"], f"Unexpected answer for rank {row['rank']}"
+            assert row["eos_reached"] == row["expected_eos"], f"Unexpected EOS for rank {row['rank']}"

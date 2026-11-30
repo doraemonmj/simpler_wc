@@ -1,0 +1,81 @@
+name: NPU Model Tests (a5)
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        required: true
+        type: string
+      full_accuracy:
+        description: Require the model case to compare its final output with golden using the same random inputs and weights.
+        required: true
+        type: boolean
+
+jobs:
+  run:
+    name: st-model-onboard-a5
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 60
+    env:
+      MODEL_RUNTIMES: host_build_graph tensormap_and_ringbuffer
+      DSV41_BUILD_ROOT: ${{ github.workspace }}/.dsv41/build
+      DSV41_REPORT_ROOT: ${{ github.workspace }}/outputs/a5-model
+      DSV41_SEED: ${{ inputs.full_accuracy && '42' || github.run_number }}
+      DSV41_WEIGHT_SOURCE: random
+      DSV41_CHECKPOINT: ""
+      DSV41_SKIP_GOLDEN: ${{ inputs.full_accuracy && '0' || '1' }}
+      CMAKE_BUILD_PARALLEL_LEVEL: "64"
+      TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
+    steps:
+      - name: Checkout target
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up environment
+        uses: ./.github/actions/setup-venv
+        with:
+          build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          packages: "--no-build-isolation --config-settings=build.targets=build_package_a5 .[test]"
+          install-torch: "false"
+          system-site-packages: "true"
+          source-cann: "true"
+
+      - name: Compile DeepSeek kernels (a5)
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          for runtime in $MODEL_RUNTIMES; do
+            export DSV41_BUILD_OUTPUT="$DSV41_BUILD_ROOT/$runtime"
+            .venv/bin/python "tests/st/a5/$runtime/deepseek_v41_full_model/main.py" \
+              --platform a5 --compile-only --compile-workers 64
+          done
+
+      - name: Run DeepSeek V4.1 pytest tests (a5)
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          cases=()
+          for runtime in $MODEL_RUNTIMES; do
+            cases+=("tests/st/a5/$runtime/deepseek_v41_full_model")
+          done
+          task-submit --device auto --device-num 4 --timeout 3300 --max-time 3600 \
+            --env DSV41_A5_ST=1 --env DSV41_SKIP_GOLDEN --env TORCH_DEVICE_BACKEND_AUTOLOAD \
+            --env DSV41_WEIGHT_SOURCE --env DSV41_SEED --env DSV41_CHECKPOINT \
+            --env DSV41_BUILD_ROOT --env DSV41_REPORT_ROOT \
+            --run "bash .claude/skills/onboard-arch-precheck/check.sh a5 && .venv/bin/python -m pytest ${cases[*]} --platform a5 --manual only --device \"\${TASK_DEVICE:?}\" --require-pto-isa --pto-session-timeout 3000 --environment-receipts --junitxml outputs/a5-model/pytest.xml -v"
+
+          for case_dir in "${cases[@]}"; do
+            jq -e --arg prefix "$case_dir/" 'any(.cases[]; .nodeid | startswith($prefix))' \
+              outputs/a5-model/pytest.plan.json
+          done
+
+      - name: Upload model reports
+        if: ${{ !cancelled() && hashFiles('outputs/a5-model/**') != '' }}
+        continue-on-error: true
+        uses: ./.github/actions/upload-diagnostics
+        with:
+          name: a5-model-${{ github.run_id }}-${{ github.run_attempt }}
+          path: outputs/a5-model
+          retention-days: 7

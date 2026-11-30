@@ -115,7 +115,7 @@ jobs:
               .claude/skills/onboard-arch-precheck/check.sh \"\$PLATFORM\" && \
               npu-smi info > outputs/framework-ci/npu-smi.txt && \
               .venv-framework/bin/python .github/actions/setup-framework/identity.py --platform \"\$PLATFORM\" && \
-              .venv-framework/bin/python -m pytest examples tests/st --platform \"\$PLATFORM\" --test-environment torch_npu --environment-receipts --verify-feature-coverage --coverage-partition all \
+              .venv-framework/bin/python -m pytest examples tests/st --ignore-glob='tests/st/a5/*/deepseek_v41_full_model' --platform \"\$PLATFORM\" --test-environment torch_npu --environment-receipts --verify-feature-coverage --coverage-partition all \
               --manual \"\$MANUAL_MODE\" --require-pto-isa --device \$TASK_DEVICE --max-parallel 4 -p no:xdist -v -s \
               --basetemp outputs/framework-ci/pytest --junitxml outputs/framework-ci/results.xml"
           .venv-framework/bin/python -m simpler_setup.test_environments verify outputs/framework-ci/results.plan.json outputs/framework-ci/results.xml

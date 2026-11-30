@@ -128,7 +128,7 @@ jobs:
 
       - name: Run pytest scene tests (a5sim)
         run: |
-          .venv/bin/python -m pytest examples tests/st --platform a5sim --device 0-15 -v \
+          .venv/bin/python -m pytest examples tests/st --ignore-glob='tests/st/a5/*/deepseek_v41_full_model' --platform a5sim --device 0-15 -v \
             --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa \
             --manual "$MANUAL_MODE"
 

@@ -32,12 +32,12 @@ selects it for diagnostics. A2/A3 retains automatic coverage.
 
 ## Full Job Matrix
 
-The complete test-type × hardware-tier matrix across automatic CI, the A5 comment workflow and Daily. A5 UT and framework tests run automatically on affected PRs; the full A5 onboard sweep uses `/run-a5`.
+The complete test-type × hardware-tier matrix across automatic CI, the A5 comment workflow and Daily. A5 UT, framework and model tests run automatically on affected PRs; the full A5 onboard sweep uses `/run-a5`.
 
 | Category | CPU (no hardware) | a2a3 runner | a5 runner |
 | -------- | ----------------- | ----------- | --------- |
 | **ut** | `ut` (py + cpp) | `ut-a2a3` (py + cpp) | `ut-a5` (py + SDK cpp) |
-| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily only), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5` |
+| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily only), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5`, `st-model-onboard-a5` |
 
 ## GitHub Actions Jobs
 
@@ -48,7 +48,7 @@ shape. The executable job bodies live in reusable workflows:
 `_packaging.yml`, `_profiling-flags-smoke.yml`, `_st-sim-a2a3.yml`,
 `_st-sim-a5.yml`, `_st-sim-wse.yml`, `_ut-npu-a2a3.yml`, `_ut-npu-a5.yml`,
 `_st-npu-a2a3.yml`, `_st-npu-a5.yml`, `_st-network1.yml`,
-`_st-model-a2a3.yml`, and `_st-framework.yml`. The simulation,
+`_st-model-a2a3.yml`, `_st-model-a5.yml`, and `_st-framework.yml`. The simulation,
 ordinary onboard, and NPU unit-test bodies are split by architecture so each
 job renders only its own steps. The framework environment shares `_st-framework.yml`;
 callers supply matching `platform` and `runs_on` inputs. Shared step scaffolding
@@ -115,6 +115,7 @@ PullRequest
   ├── st-onboard-a2a3        (a2a3 self-hosted)      — a2a3_changed && st_affected
   ├── st-framework-a2a3 (a2a3 self-hosted)     — a2a3_changed && st_affected
   ├── st-framework-a5   (a5 self-hosted)       — a5_changed && st_affected
+  ├── st-model-onboard-a5         (a5 self-hosted)  — a5_changed && st_affected
   └── st-model-onboard-a2a3       (a2a3 self-hosted)      — a2a3_changed && st_affected
 
 Admin PR comment /run-a5
@@ -136,6 +137,7 @@ Admin PR comment /run-a5
 | `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions, then adaptive-parallel DFX feature smokes |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `st-network1-onboard-a2a3` (Daily only) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
+| `st-model-onboard-a5` | a5 self-hosted | DeepSeek V4.1 Flash EP4 on four A5 devices. Affected PRs request random inputs and weights with golden disabled. Daily requires each runtime to pass its final-output golden comparison with fixed-seed random inputs and weights. |
 | `st-model-onboard-a2a3` | a2a3 self-hosted | Qwen3-14B golden checks and DeepSeek V4 Flash smokes for both runtimes, selected with `--manual only` and scheduled across four devices, in parallel with `st-onboard-a2a3` in Per-PR |
 
 ### Job phase contract
@@ -191,7 +193,7 @@ CPU jobs:
 
 NPU jobs:
 
-| Step `name:` | st-onboard-a2a3 | st-onboard-a5 | ut-a2a3 | ut-a5 | `st-framework-<platform>` | `st-network1-onboard-<platform>` | st-model-onboard-a2a3 |
+| Step `name:` | st-onboard-a2a3 | st-onboard-a5 | ut-a2a3 | ut-a5 | `st-framework-<platform>` | `st-network1-onboard-<platform>` | `st-model-onboard-<platform>` |
 | ------------ | --------------- | ------------- | ------- | ----- | ------------------------- | -------------------------------- | --------------------- |
 | `Checkout target` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `Validate manual mode` | ✓ | ✓ | — | — | ✓ | — | — |
@@ -207,12 +209,13 @@ itself, and everything the environment needs (compiler, apt packages) is
 installed before it. Only dependencies the run payload itself needs —
 GoogleTest, ccache, MPI in `_ut-no-hardware.yml` — follow it. CPU jobs have
 no post-run phase because their artifacts are reproducible on any developer
-box. Only a hardware run that did not pass uploads its logs: every such step is
+box. Hardware jobs upload diagnostic logs on failure or cancellation: every such step is
 named `Upload logs`, and its `if:` requires `failure() || cancelled()` so a
 green run leaves no artifact behind, plus `steps.diagnostics.outcome` because
 the helper checkout is best-effort. Each job keeps one such step: a job with
 several outputs — the default run root, the A2/A3 HBG capture, the A5
 args-dump manifests and payloads — lists every path in that one upload.
+The A5 model job also retains its generation and accuracy reports after a successful run.
 
 The run phase is the job's own content, but its step names are not. Each one
 starts with `Compile` (AICore kernel sources), `Build` (anything cmake builds),
@@ -241,7 +244,23 @@ result.
 | `_packaging.yml` | The apt compiler install sits between `Set up C++ compiler` and `Set up environment`: the matrix installs the project, which needs the compiler, so the venv must come after it. It has no `Verify provisioned toolchain` because its venv installs cmake and ninja itself, so the pool image carries no toolchain contract to check. |
 | `_st-framework.yml`, `_st-network1.yml` | Same preparation skeleton; the run phase is a job-specific protocol — one exclusive `task-submit` for framework, stage → run → teardown across two machines for network1. |
 | `_st-model-a2a3.yml` | Takes no `manual_mode` input (its run is `--manual only` by construction), so it has no `Validate manual mode` step; and its suite consists of standalone model tests, which the feature-coverage policy does not cover, so it has neither `--environment-receipts` nor a `Verify ... environment coverage` step. Qwen computes its torch golden and compares `out`, `k_cache`, and `v_cache`; only the DeepSeek wrappers pass `skip_golden=True`. The task explicitly receives `OMP_NUM_THREADS=16` and `MKL_NUM_THREADS=16` for torch input generation, golden computation and comparison. Kernel compilation stays outside the task with 32 workers for Qwen and 64 for DeepSeek. No post-run phase: it retains no artifact. |
+| `_st-model-a5.yml` | The EP4 job compiles both runtimes before requesting four devices. It retains the model reports for seven days. |
 | `_ut-npu-a2a3.yml`, `_ut-npu-a5.yml` | No post-run phase: they emit no retained artifacts. |
+
+### A5 full-model runner
+
+The model job uses the DeepSeek V4.1 cases in the tested Simpler checkout
+under `tests/st/a5/{runtime}/deepseek_v41_full_model/`. Each case provides
+`main.py --platform a5 --compile-only --compile-workers 64` and a pytest
+entry marked `device_count(4)`. A single pytest invocation collects both cases
+in one four-device TaskQueue allocation on a single UB group. Each case uses its
+runtime subdirectory under `DSV41_BUILD_ROOT` for kernels and `DSV41_REPORT_ROOT`
+for reports. Ordinary ST
+sweeps exclude both full-model directories. PRs use random inputs and weights
+and set `DSV41_SKIP_GOLDEN=1`. Daily sets `DSV41_SKIP_GOLDEN=0` and
+`DSV41_SEED=42`. Each daily case must assert that its final EP4 output matches
+the reference for the same random inputs and weights, and fail if the reference
+is missing. Both runtimes must execute and pass pytest. Model reports are optional.
 
 ### Multi-machine network1 jobs
 
