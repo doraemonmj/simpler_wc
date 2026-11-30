@@ -1,0 +1,22 @@
+name: PR 3265 command feedback regressions
+on:
+  push:
+    branches: [test/pr3265-review-regressions]
+
+permissions:
+  contents: read
+
+jobs:
+  regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install pytest pyyaml
+      - run: >-
+          python -m pytest --noconftest -q
+          tests/ut/py/test_ci_control.py
+          tests/ut/py/test_ci_progress.py
+          tests/ut/py/test_a5_comment_ci.py
