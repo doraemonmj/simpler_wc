@@ -89,7 +89,32 @@ def _check_scope_stats(folder, enabled, *, producer_expected=True):
     return next(iter(epochs))
 
 
-def _run(arch, runtime, device, borrowed, root, diagnostic):
+def _check_artifacts(folder, diagnostic, level, runtime, paired):
+    if paired:
+        inactive = {"swimlane": "pmu.csv", "pmu": "chip_swimlane_records.json"}[diagnostic]
+        assert not (folder / inactive).exists(), (diagnostic, level, inactive)
+        if diagnostic == "pmu" or level == 0:
+            retained = list(folder.glob("swimlane-*/records_e*.json"))
+            assert not retained, (diagnostic, level, retained)
+    if diagnostic == "scope_stats":
+        return _check_scope_stats(folder, level, producer_expected=runtime == "tensormap_and_ringbuffer")
+    checker = {"pmu": _check_pmu, "swimlane": _check_swimlane, "args_dump": _check_args_dump}
+    return checker[diagnostic](folder, level)
+
+
+def _invocations(diagnostics):
+    selections = {
+        "pmu": (2, 4, 0, 1, 2),
+        "swimlane": (4, 1, 0, 3, 2),
+        "args_dump": (3, 1, 0, 2, 3),
+        "scope_stats": (True, False, True, True),
+    }
+    for diagnostic in diagnostics:
+        for index, level in enumerate(selections[diagnostic]):
+            yield diagnostic, index, level
+
+
+def _run(arch, runtime, device, borrowed, root, *diagnostics):
     from simpler.task_interface import (  # noqa: PLC0415
         CallConfig,
         DataType,
@@ -127,17 +152,16 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
                 Tensor(backing, shapes=(count,), dtype=DataType.FLOAT32),
                 TensorArgType.INPUT if i < 2 else TensorArgType.OUTPUT_EXISTING,
             )
-        selections = {
-            "pmu": (2, 4, 0, 1, 2),
-            "swimlane": (4, 1, 0, 3, 2),
-            "args_dump": (3, 1, 0, 2, 3),
-            "scope_stats": (True, False, True, True),
-        }
-        levels = selections[diagnostic]
         diagnostic_epochs = set()
-        for invocation, level in enumerate(levels):
-            folder = root / str(invocation)
-            folder.mkdir()
+        paired = len(diagnostics) > 1
+        if paired:
+            poison = array.array("f", [-1.0]) * count
+        for diagnostic, invocation, level in _invocations(diagnostics):
+            folder = (root / diagnostic if paired else root) / str(invocation)
+            folder.mkdir(parents=True)
+            if paired:
+                # An omitted launch must not pass on the previous invocation's output.
+                worker.copy_to(buffers[2], poison)
             config = CallConfig()
             field = {
                 "pmu": "enable_pmu",
@@ -152,18 +176,12 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             worker.copy_from(result, buffers[2])
             expected = 47.0 if runtime == "tensormap_and_ringbuffer" else 42.0
             assert all(value == expected for value in result), (level, result[:8])
-            checker = {
-                "pmu": _check_pmu,
-                "swimlane": _check_swimlane,
-                "args_dump": _check_args_dump,
-            }
-            if diagnostic == "scope_stats":
-                epoch = _check_scope_stats(folder, level, producer_expected=runtime == "tensormap_and_ringbuffer")
-            else:
-                epoch = checker[diagnostic](folder, level)
+            epoch = _check_artifacts(folder, diagnostic, level, runtime, paired)
             if epoch is not None:
                 assert epoch not in diagnostic_epochs, (invocation, epoch, diagnostic_epochs)
                 diagnostic_epochs.add(epoch)
+            if paired:
+                print(f"DFX_CHECKED {diagnostic} {invocation} {level}")
     finally:
         # The caller stream may still hold a wait after the kernel boundaries.
         if stream.value:
@@ -179,18 +197,29 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             contexts.close()
 
 
-@pytest.mark.parametrize(("diagnostic", "event_override"), [("swimlane", None), ("pmu", None), ("pmu", 4)])
-@pytest.mark.parametrize("borrowed", [False, True])
 @pytest.mark.parametrize(
-    ("arch", "runtime"),
+    ("arch", "runtime", "borrowed", "diagnostics", "event_override"),
     [
-        pytest.param(arch, runtime, marks=[pytest.mark.requires_hardware, pytest.mark.platforms([arch])])
-        for arch in ("a2a3", "a5")
+        pytest.param(
+            arch,
+            runtime,
+            borrowed,
+            diagnostics,
+            override,
+            marks=[pytest.mark.requires_hardware, pytest.mark.platforms([arch])],
+            id=f"{arch}-{runtime}-{borrowed}-{'-'.join(diagnostics)}-{override}",
+        )
+        for arch, cases in (
+            ("a2a3", [(("swimlane",), None), (("pmu",), None), (("pmu",), 4)]),
+            ("a5", [(("pmu", "swimlane"), None), (("pmu",), 4)]),
+        )
         for runtime in ("host_build_graph", "tensormap_and_ringbuffer")
+        for borrowed in (False, True)
+        for diagnostics, override in cases
     ],
 )
 def test_worker_uses_each_invocations_selection(
-    arch, runtime, borrowed, diagnostic, event_override, tmp_path, request, monkeypatch
+    arch, runtime, borrowed, diagnostics, event_override, tmp_path, request, monkeypatch
 ):
     if event_override is None:
         monkeypatch.delenv("SIMPLER_PMU_EVENT_TYPE", raising=False)
@@ -207,7 +236,7 @@ def test_worker_uses_each_invocations_selection(
             device,
             str(int(borrowed)),
             str(tmp_path),
-            diagnostic,
+            *diagnostics,
         ],
         cwd=Path(__file__).resolve().parents[4],
         capture_output=True,
@@ -216,6 +245,10 @@ def test_worker_uses_each_invocations_selection(
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+    if arch == "a5" and event_override is None:
+        expected = [f"DFX_CHECKED {name} {i} {level}" for name, i, level in _invocations(("pmu", "swimlane"))]
+        checked = [line for line in result.stdout.splitlines() if line.startswith("DFX_CHECKED ")]
+        assert len(checked) == 10 and checked == expected, checked
 
 
 @pytest.mark.parametrize(
@@ -287,4 +320,4 @@ def test_worker_collects_scope_stats_each_invocation(arch, runtime, borrowed, tm
 
 
 if __name__ == "__main__":
-    _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), bool(int(sys.argv[4])), Path(sys.argv[5]), sys.argv[6])
+    _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), bool(int(sys.argv[4])), Path(sys.argv[5]), *sys.argv[6:])

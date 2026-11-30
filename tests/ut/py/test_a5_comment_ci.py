@@ -125,7 +125,7 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
     )
     assert job["uses"] == "./.github/workflows/_ut-npu-a5.yml"
     assert json.loads(job["with"]["runs_on"]) == ["self-hosted", "a5"]
-    assert job["with"]["include_cann_examples"] == "true"
+    assert "include_cann_examples" not in job["with"]
     onboard = ci["st-onboard-a5"]
     assert onboard["uses"] == "./.github/workflows/_st-npu-a5.yml"
     assert onboard["with"]["ref"] == "${{ github.sha }}"
@@ -190,7 +190,7 @@ def test_authorized_topology_pins_all_suites_and_keeps_reporting_permission_sepa
                 assert step["with"]["ref"] == "${{ github.workflow_sha }}"
                 assert step["with"]["sparse-checkout"] == ".github/actions/upload-diagnostics"
                 assert step["continue-on-error"] == "true"
-    assert jobs["ut-a5"]["with"]["include_cann_examples"] == "true"
+    assert "include_cann_examples" not in jobs["ut-a5"]["with"]
     assert jobs["st-onboard-a5"]["with"]["include_dfx_smokes"] == "true"
     assert "st-framework-a5" not in jobs
     report = jobs["report"]
@@ -428,3 +428,19 @@ def test_report_ignores_unadmitted_requests(admitted):
     else:
         gate["result"] = "failure"
     assert _execute("report", fixture)["comments"] == []
+
+
+def test_cann_smoke_runs_only_in_a5_daily_after_a_successful_host_build():
+    name = "cann-smoke-a5"
+    for workflow in ("ci", "ci-a5-comment"):
+        assert name not in _workflow(workflow)["jobs"]
+    job = _workflow("daily")["jobs"][name]
+    assert "if" not in job
+    assert job["uses"] == "./.github/workflows/_cann-smoke-a5.yml"
+    assert json.loads(job["with"]["runs_on"]) == ["self-hosted", "a5"]
+    build, run = _workflow("_cann-smoke-a5")["jobs"]["run"]["steps"][-2:]
+    assert "tools/build_a5_ci.py" in build["run"] and "--smoke" in build["run"]
+    assert "task-submit" not in build["run"]
+    assert "if" not in run and "continue-on-error" not in build and "continue-on-error" not in run
+    assert run["env"]["SMOKE_INVENTORY"] == "${{ steps.build.outputs.inventory }}"
+    assert "task-submit" in run["run"] and '--run-only "$TASK_DEVICE" "$SMOKE_INVENTORY"' in run["run"]

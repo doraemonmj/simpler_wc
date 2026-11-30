@@ -25,6 +25,11 @@ jobs:
       runs_on: '["macos-latest"]'
       setup_variant: github
 
+  cann-smoke-a5:
+    uses: ./.github/workflows/_cann-smoke-a5.yml
+    with:
+      runs_on: '["self-hosted","a5"]'
+
   st-sim-a2a3:
     strategy:
       fail-fast: false

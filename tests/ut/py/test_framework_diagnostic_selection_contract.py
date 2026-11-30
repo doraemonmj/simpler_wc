@@ -101,6 +101,22 @@ def test_off_calls_allow_host_logs_without_diagnostic_records(consumer, exports)
     assert consumer._check_exports(exports, "host_build_graph") == [11, 12]
 
 
+@pytest.mark.parametrize("diagnostic,level", [("pmu", 2), ("swimlane", 0)])
+def test_paired_worker_rejects_retained_swimlane_when_disabled(tmp_path, monkeypatch, diagnostic, level):
+    from tests.ut.py.hardware.test_worker_diagnostic_selection import _check_artifacts  # noqa: PLC0415
+
+    if diagnostic == "pmu":
+        monkeypatch.delenv("SIMPLER_PMU_EVENT_TYPE", raising=False)
+        (tmp_path / "pmu.csv").write_text(f"event_type,run_epoch,pmu_total_cycles\n{level},13,100\n")
+    retained = tmp_path / "swimlane-0"
+    retained.mkdir()
+    (retained / "host.log").touch()
+    _check_artifacts(tmp_path, diagnostic, level, "host_build_graph", paired=True)
+    (retained / "records_e13.json").touch()
+    with pytest.raises(AssertionError, match="records_e13"):
+        _check_artifacts(tmp_path, diagnostic, level, "host_build_graph", paired=True)
+
+
 @pytest.mark.parametrize(
     "defect",
     ["stale_level", "stale_event", "duplicate_epoch", "mixed_epoch", "stale_phase", "off_record", "poison", "missing"],

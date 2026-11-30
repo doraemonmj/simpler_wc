@@ -9,6 +9,10 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#ifdef NDEBUG
+#error "This probe needs assertions enabled"
+#endif
+
 #include <acl/acl.h>
 #include <algorithm>
 #include <cassert>
@@ -16,6 +20,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <initializer_list>
+#include <string_view>
 #include <string>
 #include <sstream>
 #include <filesystem>
@@ -1173,6 +1179,10 @@ static auto write_diagnostic_error_tail(DeviceRunResultRegion &region, int)
 template <class Header>
 static void write_diagnostic_error_tail(DeviceRunResultRegion &, long) {}
 
+static void report_observer_pass(const char *scenario, uint32_t mode) {
+    std::printf("OBSERVER_OK %s %s %u %s\n", SIMPLER_PLATFORM_NAME, SIMPLER_RUNTIME_NAME, mode, scenario);
+}
+
 static void check_clock_export(uint32_t mode, const std::filesystem::path &directory) {
     assert(std::filesystem::create_directories(directory));
     bind_runtime_log(directory.string());
@@ -1262,6 +1272,7 @@ static void check_clock_export(uint32_t mode, const std::filesystem::path &direc
     std::free(original);
     std::free(successor);
     std::puts("PASS: original clock export follows root span and survives slot reuse");
+    report_observer_pass("clock-export", mode);
 }
 
 // Each observer case runs in a fresh process. RTS leaves model transfer and
@@ -1274,6 +1285,7 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
             check_original_core_observation(mode, true, borrowed);
         }
         std::puts("PASS: late error uses original retained streams after slot retirement");
+        report_observer_pass("late-stream-error", mode);
         return;
     }
     bind_runtime_log();
@@ -1464,6 +1476,7 @@ static void check_observation(const std::string &scenario, uint32_t mode) {
     }
     if (scenario == "success-record-error" && mode == 0) check_proof_identity_widths();
     std::puts("PASS: real runtime observer and Program delivery contract");
+    report_observer_pass(scenario.c_str(), mode);
 }
 
 static void check_owned_unknown_close(const std::string &scenario) {
@@ -2703,15 +2716,29 @@ static void check_submission_resource_binding() {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 4 && std::strcmp(argv[1], "--observer") == 0) {
+    if (argc > 1 && std::strcmp(argv[1], "--observer") == 0) {
+        const std::initializer_list<std::string_view> scenarios{"success-record-error",     "failed-record-success",
+                                                                "missing-record-success",   "stale-record-success",
+                                                                "malformed-record-success", "copy-error-success",
+                                                                "error-record-error",       "retired-error-record",
+                                                                "copy-error-error",         "core-error",
+                                                                "program-output",           "output-copy-error",
+                                                                "kernel-no-copy",           "unknown-stop",
+                                                                "late-stream-error",        "clock-export"};
+        if (argc != 4 || std::strlen(argv[3]) != 1 || argv[3][0] < '0' || argv[3][0] > '3' ||
+            std::find(scenarios.begin(), scenarios.end(), argv[2]) == scenarios.end())
+            return 2;
+        const auto mode = static_cast<uint32_t>(argv[3][0] - '0');
+        const bool hbg = std::strcmp(SIMPLER_RUNTIME_NAME, "host_build_graph") == 0;
+        if (mode != 0 && (!hbg || std::strcmp(SIMPLER_PLATFORM_NAME, "a5") != 0)) return 2;
         if (std::strcmp(argv[2], "clock-export") == 0) {
+            if (!hbg) return 2;
             check_clock_export(
-                static_cast<uint32_t>(std::stoul(argv[3])),
-                std::filesystem::absolute(argv[0]).parent_path() / ("clock-export-" + std::string(argv[3]))
+                mode, std::filesystem::absolute(argv[0]).parent_path() / ("clock-export-" + std::string(argv[3]))
             );
-            return 0;
+        } else {
+            check_observation(argv[2], mode);
         }
-        check_observation(argv[2], static_cast<uint32_t>(std::stoul(argv[3])));
         return 0;
     }
     if (argc == 2) {

@@ -214,16 +214,37 @@ def test_selected_suites_run_after_sibling_failure_when_setup_succeeded(arch):
     steps = {step["id"]: step for step in workflow["jobs"]["run"]["steps"] if "id" in step}
     assert steps["setup"]["uses"] == "./.github/actions/setup-venv"
     # An explicit status function replaces Actions' implicit success() after an earlier step fails.
-    ready = {"!cancelled()", "steps.setup.outcome == 'success'"}
-    sdk = ready | {"inputs.run_sdk"}
-    hardware = ready | {"inputs.run_hardware"}
-    conditions = {
-        "sdk_py": sdk,
-        "sdk_cpp": sdk | {f"hashFiles('tests/ut/cpp/{arch}/toolkit/**/test_*.cpp') != ''"},
-        "hardware_cpp": hardware | {f"hashFiles('tests/ut/cpp/{arch}/hardware/**/test_*.cpp') != ''"},
-        "hardware": hardware,
-        "smoke": hardware | {"inputs.include_cann_examples"},
-    }
+    if arch == "a5":
+        complete = {"!cancelled()"}
+        conditions = {
+            "sdk_py": complete | {"steps.build.outputs.package == 'true'", "inputs.run_sdk"},
+            "sdk_cpp": complete | {"steps.build.outputs.toolkit == 'true'"},
+            "hardware": complete | {"steps.build.outputs.package == 'true'", "inputs.run_hardware"},
+        }
+        assert "tools/build_a5_ci.py" in steps["build"]["run"]
+        assert "task-submit" not in steps["build"]["run"]
+        assert steps["build"]["env"] == {
+            "SDK_CPP": "${{ inputs.run_sdk && hashFiles('tests/ut/cpp/a5/toolkit/**/test_*.cpp') != '' }}",
+            "HW_CPP": "${{ inputs.run_hardware && hashFiles('tests/ut/cpp/a5/hardware/**/test_*.cpp') != '' }}",
+            "HARDWARE": "${{ inputs.run_hardware }}",
+        }
+        assert steps["hardware"]["env"]["SIMPLER_UT_PROBE_DIR"] == "${{ steps.build.outputs.directory }}/probes"
+        assert "smoke" not in steps and "--smoke" not in steps["build"]["run"]
+        hardware_run = steps["hardware"]["run"]
+        assert hardware_run.index("task-submit") < hardware_run.index("check_a5_probe_results.py")
+        assert 'mktemp "$RUNNER_TEMP/a5-hardware-XXXXXX.xml"' in hardware_run
+    else:
+        ready = {"!cancelled()", "steps.setup.outcome == 'success'"}
+        sdk = ready | {"inputs.run_sdk"}
+        hardware = ready | {"inputs.run_hardware"}
+        conditions = {
+            "sdk_py": sdk,
+            "sdk_cpp": sdk | {f"hashFiles('tests/ut/cpp/{arch}/toolkit/**/test_*.cpp') != ''"},
+            "hardware_cpp": hardware | {f"hashFiles('tests/ut/cpp/{arch}/hardware/**/test_*.cpp') != ''"},
+            "hardware": hardware,
+            "smoke": hardware | {"inputs.include_cann_examples"},
+        }
+
     for step_id, required in conditions.items():
         step = steps[step_id]
         expression = step["if"].removeprefix("${{").removesuffix("}}")
@@ -231,15 +252,16 @@ def test_selected_suites_run_after_sibling_failure_when_setup_succeeded(arch):
         assert not step.get("continue-on-error"), step_id
 
     assert f"requires_toolkit --ut-arches {arch}" in steps["sdk_py"]["run"]
-    for step_id in ("sdk_py", "sdk_cpp", "hardware_cpp"):
+    for step_id in ("sdk_py", "sdk_cpp", "build" if arch == "a5" else "hardware_cpp"):
         assert "task-submit" not in steps[step_id]["run"], step_id
     assert "task-submit" in steps["hardware"]["run"]
     assert f"tools/run_hardware_ut.sh {arch} " in steps["hardware"]["run"]
     device_tests = (_ROOT / "tools/run_hardware_ut.sh").read_text()
     assert "requires_hardware" in device_tests
     assert '--platform "$arch"' in device_tests
-    assert "task-submit" in steps["smoke"]["run"]
-    assert "tools/build_cann_examples.sh" in steps["smoke"]["run"]
+    if arch == "a2a3":
+        assert "task-submit" in steps["smoke"]["run"]
+        assert "tools/build_cann_examples.sh" in steps["smoke"]["run"]
 
 
 def test_rename_from_hardware_to_cpu_preserves_both_architectures(tmp_path):

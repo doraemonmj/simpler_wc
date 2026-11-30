@@ -23,10 +23,6 @@ on:
         description: Run CPU tests that require the A5 CANN SDK.
         type: boolean
         default: true
-      include_cann_examples:
-        required: false
-        default: false
-        type: boolean
 
 jobs:
   run:
@@ -34,6 +30,8 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 60
     env:
+      # Host preparation imports torch for CPU tensors. Device UT uses the native runtime.
+      TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
@@ -50,60 +48,60 @@ jobs:
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
-          packages: "--no-build-isolation --config-settings=build.targets=build_package_a5 .[test]"
           install-torch: "false"
           system-site-packages: "true"
           source-cann: "true"
 
-      - name: Run SDK Python unit tests on the host (a5)
-        id: sdk_py
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk }}
-        run: |
-          source /usr/local/Ascend/cann/set_env.sh
-          .venv/bin/python -m pytest tests/ut -m requires_toolkit --ut-arches a5 -q
-
-      - name: Build and run SDK C++ unit tests on the host (a5)
-        id: sdk_cpp
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_sdk && hashFiles('tests/ut/cpp/a5/toolkit/**/test_*.cpp') != '' }}
+      - name: Build selected A5 UT artifacts on the host
+        id: build
+        env:
+          SDK_CPP: ${{ inputs.run_sdk && hashFiles('tests/ut/cpp/a5/toolkit/**/test_*.cpp') != '' }}
+          HW_CPP: ${{ inputs.run_hardware && hashFiles('tests/ut/cpp/a5/hardware/**/test_*.cpp') != '' }}
+          HARDWARE: ${{ inputs.run_hardware }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
-          cmake -B build/ut-toolkit -S tests/ut/cpp -DSIMPLER_ENABLE_TOOLKIT_TESTS=ON -DSIMPLER_ENABLE_HARDWARE_TESTS=OFF
-          cmake --build build/ut-toolkit --target ut_toolkit_a5
+          directory=$(mktemp -d "$RUNNER_TEMP/a5-ut-XXXXXXXX")
+          echo "directory=$directory/build" >> "$GITHUB_OUTPUT"
+          args=()
+          if [[ "$SDK_CPP" == true ]]; then args+=(--sdk-cpp); fi
+          if [[ "$HW_CPP" == true ]]; then args+=(--hardware-cpp); fi
+          if [[ "$HARDWARE" == true ]]; then args+=(--hardware); fi
+          export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+          python tools/build_a5_ci.py "$directory/build" "${args[@]}"
+
+      - name: Run SDK Python unit tests on the host (a5)
+        id: sdk_py
+        if: ${{ !cancelled() && steps.build.outputs.package == 'true' && inputs.run_sdk }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          shopt -s globstar failglob
+          .venv/bin/python -m pytest tests/ut/py/**/toolkit/ -m requires_toolkit --ut-arches a5 -q -n 4 --dist loadfile --durations=15
+
+      - name: Run SDK C++ unit tests on the host (a5)
+        id: sdk_cpp
+        if: ${{ !cancelled() && steps.build.outputs.toolkit == 'true' }}
+        run: |
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
           ctest --test-dir build/ut-toolkit -L '^requires_toolkit$' -L '^ut_a5$' \
             --output-on-failure --timeout 300 --no-tests=error
 
-      - name: Build hardware C++ unit tests (a5)
-        id: hardware_cpp
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware && hashFiles('tests/ut/cpp/a5/hardware/**/test_*.cpp') != '' }}
-        run: |
-          source /usr/local/Ascend/cann/set_env.sh
-          source .venv/bin/activate
-          cmake -B build/ut-hardware -S tests/ut/cpp -DSIMPLER_ENABLE_HARDWARE_TESTS=ON -DSIMPLER_ENABLE_TOOLKIT_TESTS=OFF
-          cmake --build build/ut-hardware --target ut_hardware_a5
-
       - name: Run hardware unit tests (a5)
         id: hardware
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware }}
+        if: ${{ !cancelled() && steps.build.outputs.package == 'true' && inputs.run_hardware }}
         env:
-          RUN_CPP: ${{ steps.hardware_cpp.outcome == 'success' }}
+          SIMPLER_UT_FIXTURE_DIR: ${{ steps.build.outputs.directory }}/fixtures
+          SIMPLER_UT_PROBE_DIR: ${{ steps.build.outputs.directory }}/probes
+          RUN_CPP: ${{ steps.build.outputs.hardware == 'true' }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           source .venv/bin/activate
+          export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+          SIMPLER_UT_JUNIT=$(mktemp "$RUNNER_TEMP/a5-hardware-XXXXXX.xml")
+          export SIMPLER_UT_JUNIT
+          hardware_status=0
           task-submit --timeout 3600 --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
-            --run "bash tools/run_hardware_ut.sh a5 $RUN_CPP"
-
-      # Every tool under tools/cann-examples, discovered rather than named, and
-      # each one smoke-run on a locked device via its own smoke.sh. The by-name
-      # list this replaces grew one entry per rot incident, so a tool nobody had
-      # listed was a tool nobody compiled: aicore-notification-perf had stopped
-      # building on CANN 9.x (#2333) and aicpu-mmio-probes was failing to link,
-      # both unnoticed. Adding a tool now needs no workflow edit, and a tool that
-      # builds but cannot run is a failure rather than a silent pass.
-      - name: Build and smoke-run tools/cann-examples (a5)
-        id: smoke
-        if: ${{ !cancelled() && steps.setup.outcome == 'success' && inputs.run_hardware && inputs.include_cann_examples }}
-        run: |
-          source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 3600 --max-time 1800 --device auto --device-num 1 \
-            --run "tools/build_cann_examples.sh dav-c310-cube --run \$TASK_DEVICE"
+            --run "bash tools/run_hardware_ut.sh a5 $RUN_CPP" || hardware_status=$?
+          .venv/bin/python tests/ut/py/hardware/check_a5_probe_results.py "$SIMPLER_UT_JUNIT"
+          exit "$hardware_status"

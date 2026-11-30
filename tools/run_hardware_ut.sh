@@ -15,11 +15,23 @@ arch="${1:?expected architecture}"
 run_cpp="${2:?expected C++ suite selection}"
 IFS=, read -ra devices <<< "${TASK_DEVICE:?expected task-submit device IDs}"
 
+hardware_dirs=(tests/ut)
+worker_args=()
+if [[ "$arch" == a5 ]]; then
+    # UT collection enforces the hardware/ layout. Each worker collects independently.
+    shopt -s globstar failglob
+    hardware_dirs=(tests/ut/py/**/hardware/)
+    # Replacement workers have new IDs outside the allocated device list.
+    worker_args+=(--max-worker-restart=0 --durations=25)
+fi
+if [[ -n "${SIMPLER_UT_JUNIT:-}" ]]; then
+    worker_args+=(--junitxml="$SIMPLER_UT_JUNIT")
+fi
 status=0
-python -m pytest tests/ut -m 'requires_hardware and device_count' \
+python -m pytest "${hardware_dirs[@]}" -m 'requires_hardware and device_count' \
     --platform "$arch" --device "$TASK_DEVICE" -q || status=$?
-python -m pytest tests/ut -m 'requires_hardware and not device_count' \
-    --platform "$arch" --device "$TASK_DEVICE" -n "${#devices[@]}" -q || status=$?
+python -m pytest "${hardware_dirs[@]}" -m 'requires_hardware and not device_count' \
+    --platform "$arch" --device "$TASK_DEVICE" -n "${#devices[@]}" "${worker_args[@]}" -q || status=$?
 
 if [[ "$run_cpp" == true ]]; then
     python - <<'PY'

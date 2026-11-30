@@ -63,8 +63,8 @@ Standalone runnable references for the CANN host-side ACL APIs. Each
 subdirectory is its own minimal CMake project — build and run on a host
 with `ASCEND_HOME_PATH` set.
 
-To build them all, and to build *and run* them all — the latter is what the
-`ut-a2a3` / `ut-a5` jobs do:
+A2/A3 runs the examples in `ut-a2a3`. A5 builds and runs them in the Daily
+`cann-smoke-a5` job. For A2/A3, use the commands below.
 
 ```bash
 export ASCEND_HOME_PATH=/usr/local/Ascend/ascend-toolkit/latest
