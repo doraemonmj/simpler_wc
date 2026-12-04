@@ -1,0 +1,60 @@
+name: Verify combined CI changes
+on:
+  push:
+    branches: [ci/verify-rerun-scratch-f7f41c755]
+permissions:
+  contents: read
+jobs:
+  changes:
+    uses: ./.github/workflows/_detect-changes.yml
+    with:
+      ref: ${{ github.sha }}
+      head_sha: ${{ github.sha }}
+      base_sha: f7f41c755d03dcaff91916e2722dab9b1123fbe7
+      runs_on: '["ubuntu-latest"]'
+  replay:
+    if: github.event.head_commit.message != 'Exercise cancellation'
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.changes.outputs.checkout_sha }}
+      - name: Verify the actual checkout
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git ls-remote origin "$GITHUB_REF"
+          git rev-parse HEAD
+      - name: Save a controlled failure
+        id: probe
+        continue-on-error: true
+        run: |
+          mkdir -p "$RUNNER_TEMP/scene-diagnostics"
+          git rev-parse HEAD > "$RUNNER_TEMP/scene-diagnostics/revision.log"
+          exit 1
+      - if: steps.probe.outcome == 'failure'
+        uses: ./.github/actions/upload-diagnostics
+        with:
+          name: replay-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scene-diagnostics
+          if-no-files-found: error
+          retention-days: 1
+  cancel-probe:
+    if: github.event.head_commit.message == 'Exercise cancellation'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - name: Wait for cancellation
+        run: |
+          mkdir -p "$RUNNER_TEMP/scene-diagnostics"
+          git rev-parse HEAD > "$RUNNER_TEMP/scene-diagnostics/revision.log"
+          sleep 240
+      - if: failure() || cancelled()
+        uses: ./.github/actions/upload-diagnostics
+        with:
+          name: cancellation-log
+          path: ${{ runner.temp }}/scene-diagnostics
+          if-no-files-found: error
+          retention-days: 1
