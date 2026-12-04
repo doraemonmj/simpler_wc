@@ -1,0 +1,22 @@
+name: Verify scene diagnostics
+on:
+  push:
+    branches: [ci/verify-3451-diagnostics-74a0cd2e]
+permissions:
+  contents: read
+jobs:
+  diagnostics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: 74a0cd2e25ce795897773c2302219118bdb0cd2c
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - run: |
+          python -m venv .venv
+          .venv/bin/pip install 'pytest==9.0.2'
+          .venv/bin/python -m pytest --noconftest -q \
+            tests/ut/py/test_session_timeout.py::test_session_timeout_surfaces_forked_child_traceback \
+            tests/ut/py/test_dispatch_receipts_prototype.py::test_failed_resource_output_is_kept_beside_the_report
