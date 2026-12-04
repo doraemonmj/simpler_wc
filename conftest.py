@@ -1263,13 +1263,25 @@ def _emit_group(header: str, body: str) -> None:
 _HOST_LOG_RECORD = re.compile(r"^\[mono_ns=\d+\]\[T0x[0-9a-f]+\]\[([A-Z?]+)\]")
 # The one level this bounds. `TIMING` carries the `[STRACE]` spans that produced
 # the observed flood; DEBUG, INFO, WARN and ERROR are never dropped, because a
-# fault report is the thing a reader came for and the spool file is not reachable
-# from a normal CI artifact.
+# fault report is the thing a reader came for when scanning the console.
 _HOST_LOG_DROPPABLE_LEVEL = "TIMING"
 _HOST_LOG_CONSOLE_RECORDS = 400
 
 
-def _spool_child_output(label: str, body: str) -> str | None:
+def _scene_diagnostics_dir(config) -> Path | None:
+    report = config.getoption("xmlpath", default=None)
+    if report:
+        return Path(os.path.expandvars(report)).expanduser().resolve().parent / "scene-diagnostics"
+    runner_temp = os.environ.get("RUNNER_TEMP")
+    return Path(runner_temp) / "scene-diagnostics" if runner_temp else None
+
+
+@pytest.fixture
+def scene_diagnostics_dir(pytestconfig, tmp_path_factory):
+    return _scene_diagnostics_dir(pytestconfig) or tmp_path_factory.getbasetemp() / "scene-diagnostics"
+
+
+def _spool_child_output(label: str, body: str, directory: Path) -> str | None:
     """Write one child's captured output verbatim, and return the path, or None.
 
     The returned path is the console view's licence to drop anything: `None`
@@ -1281,7 +1293,7 @@ def _spool_child_output(label: str, body: str) -> str | None:
     if not body:
         return None
     try:
-        directory = Path(tempfile.gettempdir()) / f"simpler-scene-output-{os.getpid()}"
+        directory = directory / f"simpler-scene-output-{os.getpid()}"
         directory.mkdir(parents=True, exist_ok=True)
         readable = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-")[:100]
         digest = hashlib.sha256(label.encode("utf-8", "replace")).hexdigest()[:16]
@@ -1307,9 +1319,7 @@ def _bounded_child_output(body: str, spooled: str | None) -> str:
       assertion diffs, captured-section headers and the short test summary pass
       through in place and in order; they are what a reader came for.
     - **Any record above TIMING.** A single ERROR followed by a burst of spans
-      would otherwise vanish, and the spool file below is in the runner's
-      temporary directory, which no artifact on this workflow collects — so a
-      remote reviewer could not retrieve what the console dropped.
+      would otherwise vanish, so it must remain visible in the console.
     - **Everything, when ``spooled`` is None.** The file is what makes dropping
       a rendering choice rather than a loss; without it there is no second copy
       and the console is the only record there is.
@@ -1439,7 +1449,8 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
             if res.returncode == 0:
                 print(header, flush=True)
                 return
-            spooled = _spool_child_output(nodeid, res.output)
+            directory = _scene_diagnostics_dir(cfg) or cwd / "outputs" / "scene-diagnostics"
+            spooled = _spool_child_output(nodeid, res.output, directory)
             _emit_group(header, _bounded_child_output(res.output, spooled))
             # Out-of-group summary so a reviewer scanning the collapsed
             # log still sees the failure without having to expand.

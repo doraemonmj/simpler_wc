@@ -55,6 +55,14 @@ that is safe to run after checkout lives in composite actions under `.github/act
 (`apt-install`, `cache-ccache`, `cache-pip`, `run-onboard-dfx-smokes`,
 `setup-framework`, `setup-gcc-15`, `setup-python`, `setup-venv`,
 `upload-diagnostics`, and the three `network1-*` actions).
+CPU unit tests and the three simulation scene jobs set the standard `TMPDIR`
+to GitHub Actions' `RUNNER_TEMP` when invoking pytest. Nested invocations,
+xdist workers and Python temporary files inherit the job directory.
+The runner reclaims those trees even when pytest exits before releasing its lock.
+On failure, the job uploads full scene child logs as a `*-scene-output-*`
+artifact for seven days. Jobs with a JUnit report keep scene diagnostics beside
+that report, where the existing diagnostic upload collects them.
+
 Optional onboard, Network1, and framework diagnostic uploads use the local
 `upload-diagnostics` composite action. Its definition is fetched from the
 workflow's `github.workflow_sha` into `.ci-support` at retention time, so an
@@ -557,6 +565,7 @@ not need `--max-parallel` manually.
 ### Scheduling constraints
 
 - PR simulation and no-hardware unit tests run on the self-hosted CPU pool; Daily retains GitHub-hosted coverage.
+- PR jobs build and test the merge SHA from the original event. Change detection compares the original PR base and head. Daily jobs use their event SHA, and comment-triggered hardware jobs use their authorized merge SHA. Rerunning a job uses the same revision even after the PR or base branch moves.
 - Change detection and pre-commit start with 100 commits of checkout history. They use the admitted PR base SHA when available, fetching only a missing base commit. If the merge-base is outside the shallow history, they deepen the head and base histories in two bounded rounds of 100 and 400 commits, without fetching every branch or tag. Unresolved history makes the detector run the full matrix; pre-commit fails with an explicit error rather than emitting an empty base SHA.
 - `detect-changes` is implemented once in [`.github/workflows/_detect-changes.yml`](../.github/workflows/_detect-changes.yml) and computes four axes from the PR diff — non-code (`non_code_only`), architecture (`a2a3_changed` / `a5_changed` / `wse_changed`), test category (`st_affected` / `ut_affected`), and corpus (`examples_only` / `tests_only`) — **all of them derived from one `NON_CODE` set**: `docs/`, `.docs/`, `.claude/`, `mkdocs.yml`, `.github/workflows/docs.yml`, `.gitignore`, `.pre-commit-config.yaml`, and any `*.md` file anywhere. Membership follows a file's *effect*, not its path — `mkdocs.yml` and `docs.yml` are docs tooling that happens to live outside `docs/`. An arch flag is `false` only when every changed file is in the other platforms' trees (`src/{arch}/`, `examples/{arch}/`, `tests/{st,ut/cpp}/{arch}/`) or in `NON_CODE`. The native capture suite under `tests/st/a2a3/kernel_capture/` runs on both A2/A3 and A5, with platform-specific recovery sources. Each platform also owns its `tests/ut/py/{arch}/` directory. Anything else — shared C++ (`src/common/`), Python (`python/`, `simpler_setup/`), build files (`CMakeLists.txt`, `pyproject.toml`), shared test infra (top-level `tests/ut/py/` modules, `tests/lint/`), tooling (`tools/`), or any CI implementation workflow (`.github/workflows/ci.yml`, `.github/workflows/_*.yml`) — flips all three architecture flags to `true`. CI implementation workflows are deliberately excluded from `NON_CODE`: a change to the gates or reusable job bodies must run the complete automatic matrix.
 - **Suite and UT selection.** The detector sets `st_affected=false` when all code changes match `UT_ONLY='^(tests/ut/|tools/)'`. For each UT-affecting path the detector accumulates architectures in `ut_arches` and sets the device and SDK flags for the applicable architectures. Ordinary UT modules select CPU tests. A device or SDK module selects the matching environment. Shared infrastructure and an unavailable diff select all supported environments.

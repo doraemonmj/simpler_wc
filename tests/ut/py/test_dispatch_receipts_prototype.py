@@ -155,6 +155,14 @@ def test_real_resource_skip_fails_parent(execution):
     assert "VERIFICATION_FAILED" in result.stderr
 
 
+def test_failed_resource_output_is_kept_beside_the_report(execution):
+    source = CASES.replace("def test_resource():\n    pass", 'def test_resource():\n    pytest.fail("scene failed")')
+    result, plan, _ = execution(source)
+    assert result.returncode != 0
+    (log,) = (plan.parent / "scene-diagnostics").glob("*/*.log")
+    assert "Failed: scene failed" in log.read_text()
+
+
 def test_baseline_default_does_not_make_a_plan(execution):
     # The opt-in is necessary: existing default runs do not emit strict receipts.
     result, plan, _ = execution(receipts=False)
