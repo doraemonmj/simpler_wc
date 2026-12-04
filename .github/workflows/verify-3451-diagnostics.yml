@@ -16,7 +16,7 @@ jobs:
           python-version: "3.10"
       - run: |
           python -m venv .venv
-          .venv/bin/pip install 'pytest==9.0.2'
+          .venv/bin/pip install 'pytest==9.0.2' --config-settings=build.targets=_task_interface .
           .venv/bin/python -m pytest --noconftest -q \
             tests/ut/py/test_session_timeout.py::test_session_timeout_surfaces_forked_child_traceback \
             tests/ut/py/test_dispatch_receipts_prototype.py::test_failed_resource_output_is_kept_beside_the_report
