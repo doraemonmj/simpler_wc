@@ -22,15 +22,16 @@
 #include <exception>
 #include <utility>
 
+#include "call_config.h"
 #include "common/acl_hal_device.h"
 #include "common/unified_log.h"
 #include "host/profiling_copy.h"
 #include "host/aligned_allocation.h"
 
-// The extra 64 KiB is allocation headroom for records crossing the ring boundary.
-static constexpr uint32_t kL0BufferLength = L0CaptureSession::kRingLength;
-static constexpr uint32_t kL0BufferCapacity = L0CaptureSession::kRingCapacity;
-static constexpr uint64_t kL0MaxTotalBufferBytes = 4ull << 30;
+static_assert((static_cast<uint64_t>(CallConfig::kMaxL0RingSizeMiB) << 20) + L0_DFX_TAIL_HEADROOM_BYTES <= UINT32_MAX);
+
+bool L0RingSize::valid() const { return mib > 0 && mib <= CallConfig::kMaxL0RingSizeMiB; }
+
 static constexpr std::array<unsigned int, 6> kL0MonitoredClusters = {0, 9, 17, 18, 27, 35};
 static constexpr unsigned int kL0ChannelFirst = 11;
 static constexpr unsigned int kL0SubCoresPerCluster = 3;
@@ -171,28 +172,28 @@ int L0CaptureSession::reset(bool abandon_device_resources) noexcept {
 }
 
 int L0CaptureSession::arm(
-    int device_id, int core_count, uint64_t reg_addr_table, uint64_t run_epoch, Alloc alloc, Free free
+    int device_id, int core_count, uint64_t reg_addr_table, uint64_t run_epoch, Alloc alloc, Free free, L0RingSize size
 ) {
+    if (!size.valid()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     if (active() || channels_unresolved_ || device_io_failed_ || device_id < 0 || core_count <= 0 ||
-        core_count > PLATFORM_MAX_CORES ||
-        static_cast<uint64_t>(core_count) * kL0BufferCapacity > kL0MaxTotalBufferBytes || reg_addr_table == 0 ||
-        !alloc || !free) {
+        core_count > PLATFORM_MAX_CORES || reg_addr_table == 0 || !alloc || !free) {
         return -1;
     }
     hal_device_id_ = static_cast<int>(pto::acl_to_hal_device_id(device_id));
     run_epoch_ = run_epoch;
+    ring_size_ = size;
     reg_addr_table_ = reg_addr_table;
     free_ = std::move(free);
     buffers_.reserve(static_cast<size_t>(core_count));
     for (int i = 0; i < core_count; ++i) {
-        void *buffer = alloc(kL0BufferCapacity);
+        void *buffer = alloc(ring_size_.capacity());
         if (buffer == nullptr) {
             LOG_ERROR("L0: failed to initialize GM buffer %d/%d", i, core_count);
             const int rc = reset();
-            return rc != 0 ? rc : -1;
+            return rc != 0 ? rc : SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
         }
         buffers_.push_back(buffer);
-        if (const int rc = rtMemset(buffer, kL0BufferCapacity, 0xDD, kL0BufferCapacity); rc != 0) {
+        if (const int rc = rtMemset(buffer, ring_size_.capacity(), 0xDD, ring_size_.capacity()); rc != 0) {
             LOG_ERROR("L0: rtMemset GM buffer %d/%d failed: %d", i, core_count, rc);
             device_io_failed_ = true;
             reset(/*abandon_device_resources=*/true);
@@ -206,7 +207,7 @@ int L0CaptureSession::arm(
     end_snapshots_ = alloc(buffers_.size() * sizeof(L0CoreEndSnapshot));
     if (addr_table_ == nullptr || snapshots_ == nullptr || end_snapshots_ == nullptr) {
         const int rc = reset();
-        return rc != 0 ? rc : -1;
+        return rc != 0 ? rc : SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     }
     std::vector<uint64_t> addresses;
     addresses.reserve(buffers_.size());
@@ -246,8 +247,8 @@ L0ConfigArgs L0CaptureSession::config_args(uint64_t dfx_shm) const {
         dfx_shm,
         run_epoch_,
         static_cast<uint32_t>(buffers_.size()),
-        kL0BufferLength,
-        kL0BufferCapacity,
+        ring_size_.length(),
+        ring_size_.capacity(),
         0
     };
 }
@@ -293,7 +294,7 @@ bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range) const {
     if (l0_slot_unavailable(start)) return end.reserved == L0_DFX_STATUS_UNAVAILABLE;
     if (end.reserved != L0_DFX_STATUS_STAGED) return false;
     *range = l0_plan_ring_range(
-        start.initial_wptr, start.initial_samp_wrt, end.samp_wrt, end.wptr, kRingLength, kRingCapacity
+        start.initial_wptr, start.initial_samp_wrt, end.samp_wrt, end.wptr, ring_size_.length(), ring_size_.capacity()
     );
     return range->trustworthy();
 }
@@ -312,7 +313,7 @@ static inline const volatile void *l0_device_offset(const void *base, size_t off
 
 int L0CaptureCollector::initialize(
     const NativeRunIdentity &identity, int device_id, int core_count, uint64_t register_table, Alloc alloc_cb,
-    Free free_cb
+    Free free_cb, L0RingSize size
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     if (capture_owner_ || device_io_failed()) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -321,9 +322,11 @@ int L0CaptureCollector::initialize(
     free_ = std::move(free_cb);
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
-        rc = session_.arm(device_id, core_count, register_table, identity.run_epoch, alloc_cb, free_);
+        rc = session_.arm(device_id, core_count, register_table, identity.run_epoch, alloc_cb, free_, size);
         if (rc == 0) rc = init(std::move(alloc_cb));
         if (rc == 0) return 0;
+    } catch (const std::bad_alloc &) {
+        rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     } catch (const std::exception &error) {
         LOG_WARN("L0 setup raised an exception: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
@@ -461,9 +464,9 @@ int L0CaptureCollector::init(Alloc alloc_cb) {
     const auto num_cores = static_cast<uint32_t>(session_.buffers().size());
     shm_size_ = l0_dfx_data_size(num_cores);
     shm_host_.reset(static_cast<uint8_t *>(simpler::platform::aligned_host_alloc(shm_size_)));
-    if (!shm_host_) return -1;
+    if (!shm_host_) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     shm_dev_ = alloc_cb(shm_size_);
-    if (!shm_dev_) return -1;
+    if (!shm_dev_) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     std::memset(shm_host_.get(), 0, shm_size_);
     auto *header = reinterpret_cast<L0DataHeader *>(shm_host_.get());
     header->num_cores = num_cores;

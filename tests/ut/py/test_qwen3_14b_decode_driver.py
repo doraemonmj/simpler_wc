@@ -266,7 +266,14 @@ def test_correctness_reuses_one_materialized_fixture(monkeypatch, relative_path:
 
     capture_l0 = platform == "a5"
     assert (
-        driver.run([7], platform, enable_chip_swimlane=3, enable_swimlane_overhead=True, enable_l0_swimlane=capture_l0)
+        driver.run(
+            [7],
+            platform,
+            enable_chip_swimlane=3,
+            enable_swimlane_overhead=True,
+            enable_l0_swimlane=capture_l0,
+            **({"l0_ring_size_mib": 128} if capture_l0 else {}),
+        )
         == 0
     )
 
@@ -277,6 +284,8 @@ def test_correctness_reuses_one_materialized_fixture(monkeypatch, relative_path:
     assert [name for _, name in worker.uploads] == [name for name in names if name != "out"]
     assert worker.runs[0][2].enable_chip_swimlane == 3
     assert worker.runs[0][2].enable_l0_swimlane is capture_l0
+    if capture_l0:
+        assert worker.runs[0][2].l0_ring_size_mib == 128
     assert worker.runs[0][2].output_prefix == "diagnostic-output"
     assert worker.events.index("autoload") > max(i for i, event in enumerate(worker.events) if event == "copy_to")
     assert worker.events.index("autoload") < worker.events.index("run")

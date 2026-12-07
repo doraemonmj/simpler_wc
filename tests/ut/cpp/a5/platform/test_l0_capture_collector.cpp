@@ -112,7 +112,7 @@ protected:
             for (int i = 0; i < core_count; ++i) {
                 start[i].requested_base = buffers[i];
                 start[i].observed_base = buffers[i];
-                start[i].observed_len = L0CaptureSession::kRingLength;
+                start[i].observed_len = L0RingSize{}.length();
                 start[i].observed_global_en = 1;
                 start[i].initial_wptr = 0;
                 start[i].initial_samp_wrt = 0;
@@ -157,6 +157,31 @@ protected:
         copy_fault::reset();
     }
 };
+
+TEST(L0CaptureSession, ConfiguredRingLengthAndCapacityReachTheSampler) {
+    L0CaptureSession session;
+    const L0RingSize size{2};
+    size_t first_allocation = 0;
+    ASSERT_EQ(
+        session.arm(
+            0, 1, 1, 42,
+            [&](size_t bytes) {
+                if (first_allocation == 0) first_allocation = bytes;
+                return std::malloc(bytes);
+            },
+            [](void *ptr) {
+                std::free(ptr);
+                return 0;
+            },
+            size
+        ),
+        0
+    );
+    const auto config = session.config_args(0);
+    EXPECT_EQ(config.buffer_len, 2u << 20);
+    EXPECT_EQ(config.buffer_capacity, config.buffer_len + L0_DFX_TAIL_HEADROOM_BYTES);
+    EXPECT_EQ(first_allocation, config.buffer_capacity);
+}
 
 TEST(L0CaptureSession, RemappedDeviceOwnsClockAndChannels) {
     L0CaptureSession session;
@@ -377,7 +402,7 @@ TEST_F(L0CollectorLifecycle, TerminalCopyPreservesOrderAcrossRingWrap) {
                 const auto *buffers = reinterpret_cast<const uint64_t *>(args.gm_addr_table);
                 auto *start = reinterpret_cast<L0CoreRegSnapshot *>(args.snapshots);
                 auto *end = reinterpret_cast<L0CoreEndSnapshot *>(args.end_snapshots);
-                start[0].initial_wptr = L0CaptureSession::kRingLength - 16;
+                start[0].initial_wptr = L0RingSize{}.length() - 16;
                 end[0].wptr = 16;
                 auto *buffer = reinterpret_cast<char *>(buffers[0]);
                 std::memcpy(buffer + start[0].initial_wptr, expected.data(), 16);
@@ -491,7 +516,7 @@ TEST_F(L0CollectorLifecycle, AbortedConfiguredRunNeedsStopProofBeforeFree) {
 }
 
 TEST_F(L0CollectorLifecycle, TrustworthyExactlyFullRingIsCopied) {
-    ASSERT_EQ(prepare_terminal(true, L0CaptureSession::kRingLength), 0);
+    ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length()), 0);
     ASSERT_EQ(
         collector.close_run(
             identity, true,
@@ -502,7 +527,7 @@ TEST_F(L0CollectorLifecycle, TrustworthyExactlyFullRingIsCopied) {
         0
     );
     const auto run = path / "l0_raw/run_42";
-    EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), L0CaptureSession::kRingLength);
+    EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), L0RingSize{}.length());
     std::ifstream file(run / "manifest.json");
     const std::string manifest(std::istreambuf_iterator<char>{file}, {});
     EXPECT_NE(manifest.find("\n  \"capture_complete\": true"), std::string::npos);
@@ -564,7 +589,7 @@ TEST_F(L0CollectorLifecycle, MissingProducerStopMarksTerminalCopyIncomplete) {
 }
 
 TEST_F(L0CollectorLifecycle, OverwrittenTerminalRangeCannotClaimCompleteCapture) {
-    ASSERT_EQ(prepare_terminal(true, L0CaptureSession::kRingLength + 1), 0);
+    ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length() + 1), 0);
     ASSERT_EQ(
         collector.close_run(
             identity, true,
@@ -594,7 +619,7 @@ TEST_F(L0CollectorLifecycle, OneInvalidCoreKeepsOtherCoresRawData) {
                 auto *ends = reinterpret_cast<L0CoreEndSnapshot *>(args.end_snapshots);
                 for (uint32_t core = 0; core < 2; ++core) {
                     starts[core].requested_base = starts[core].observed_base = buffers[core];
-                    starts[core].observed_len = L0CaptureSession::kRingLength;
+                    starts[core].observed_len = L0RingSize{}.length();
                     starts[core].observed_global_en = 1;
                     ends[core].wptr = ends[core].samp_wrt = static_cast<uint32_t>(expected.size());
                     ends[core].reserved = core == 0 ? L0_DFX_STATUS_UNTRUSTWORTHY : L0_DFX_STATUS_STAGED;

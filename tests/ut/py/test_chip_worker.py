@@ -3526,6 +3526,7 @@ class TestMailboxConfigRoundtrip:
         cfg.aicpu_thread_num = 2
         cfg.enable_chip_swimlane = 3
         cfg.enable_l0_swimlane = enable_l0
+        cfg.l0_ring_size_mib = 128 if enable_l0 else 0
         cfg.enable_dump_args = 2
         cfg.enable_pmu = 5
         cfg.enable_dep_gen = True
@@ -3546,6 +3547,7 @@ class TestMailboxConfigRoundtrip:
             cfg.enable_pmu,
             int(cfg.enable_dep_gen),
             int(cfg.enable_scope_stats),
+            cfg.l0_ring_size_mib,
             *cfg.runtime_env.ring_task_window,
             *cfg.runtime_env.ring_heap,
             *cfg.runtime_env.ring_dep_pool,
@@ -3553,12 +3555,13 @@ class TestMailboxConfigRoundtrip:
         )
 
         assert _CFG_FMT.size == 1152
-        assert buf[_OFF_CONFIG + 28 : _OFF_CONFIG + 32] == b"\0" * 4
+        assert struct.unpack_from("=i", buf, _OFF_CONFIG + 28) == (cfg.l0_ring_size_mib,)
         assert struct.unpack_from("=4Q", buf, _OFF_CONFIG + 32) == (16, 32, 128, 256)
         decoded = _read_config_from_mailbox(memoryview(buf))
         assert decoded.aicpu_thread_num == 2
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_l0_swimlane is enable_l0
+        assert decoded.l0_ring_size_mib == cfg.l0_ring_size_mib
         assert decoded.enable_dump_args == 2
         assert decoded.enable_pmu == 5
         assert decoded.enable_dep_gen is True
@@ -3591,6 +3594,17 @@ class TestMailboxConfigRoundtrip:
         assert _level_capture_prefix("", attached) == ""
         assert _level_capture_prefix("/tmp/out", attached) == "/tmp/out/node4"
 
+    def test_chip_process_config_roundtrip_keeps_l0_size(self):
+        from simpler.chip_process import _pack_config, _unpack_config  # noqa: PLC0415
+
+        source = CallConfig()
+        source.enable_l0_swimlane = True
+        source.l0_ring_size_mib = 128
+        source.output_prefix = "/tmp/out"
+        decoded = _unpack_config(_pack_config(source))
+        assert decoded.enable_l0_swimlane
+        assert decoded.l0_ring_size_mib == 128
+
     def test_rank_directory_covers_every_diagnostic(self):
         # rankN/dN separates one ChipWorker child's artifacts from its siblings',
         # which every diagnostic needs.
@@ -3616,6 +3630,7 @@ class TestMailboxConfigRoundtrip:
                 cfg.enable_pmu,
                 int(cfg.enable_dep_gen),
                 int(cfg.enable_scope_stats),
+                cfg.l0_ring_size_mib,
                 *cfg.runtime_env.ring_task_window,
                 *cfg.runtime_env.ring_heap,
                 *cfg.runtime_env.ring_dep_pool,

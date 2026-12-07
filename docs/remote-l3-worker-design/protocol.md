@@ -18,7 +18,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 6
+  version = 7
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
   session_id
@@ -69,8 +69,9 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-SLR3 v6 encodes the following `CallConfigWire` fields in order.
-The L0 switch occupies four bytes even when disabled.
+SLR3 v7 encodes the following `CallConfigWire` fields in order.
+Every TASK carries both the L0 switch and the per-physical-subcore ring size.
+A size of zero leaves the size unspecified. Positive sizes are expressed in MiB.
 
 ```text
 aicpu_thread_num: int32
@@ -80,13 +81,16 @@ enable_dump_args: int32
 enable_pmu: int32
 enable_dep_gen: int32
 enable_scope_stats: int32
+l0_ring_size_mib: int32
 output_prefix: string(max=1024)
 ```
 
 The local codec implementation in `src/common/hierarchical/remote_wire.*`
 encodes these fields explicitly and rejects drift through decode-time bounds
-checks. The local fork/shm mailbox continues to memcpy the packed `CallConfig`
-POD because it is same-binary IPC, not the cross-host protocol.
+checks. The local fork/shm mailbox copies the packed `CallConfig` directly.
+Mailbox task protocol v9 uses the previously reserved four bytes before
+`runtime_env` for `l0_ring_size_mib`, preserving the offsets of the arrays
+and the output prefix.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
@@ -155,7 +159,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire` in SLR3 v6 contains:
+`RemoteTaskArgsWire` in SLR3 v7 contains:
 
 ```text
 tensor_count: uint32

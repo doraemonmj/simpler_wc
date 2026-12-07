@@ -119,7 +119,7 @@ struct alignas(uint64_t) CallConfig {
     int32_t enable_pmu = 0;  // 0 = disabled; >0 = enabled, value selects event type
     int32_t enable_dep_gen = 0;
     int32_t enable_scope_stats = 0;  // writes <output_prefix>/scope_stats/scope_stats.jsonl
-    uint32_t reserved = 0;           // Explicit wire padding before the 64-bit arrays.
+    int32_t l0_ring_size_mib = 0;    // Per physical subcore; zero leaves the size unspecified.
     RuntimeEnv runtime_env;          // per-task ring sizing
     char output_prefix[1024] = {};
 
@@ -129,6 +129,15 @@ struct alignas(uint64_t) CallConfig {
     }
 
     bool output_prefix_set() const noexcept { return output_prefix[0] != '\0'; }
+
+    // The L0 sampler's byte-length register is uint32_t.
+    static constexpr int32_t kMaxL0RingSizeMiB = UINT32_MAX >> 20;
+
+    static void validate_l0_ring_size_mib(int32_t value) {
+        if (value < 0 || value > kMaxL0RingSizeMiB) {
+            throw std::invalid_argument("CallConfig: l0_ring_size_mib must be in [0, 4095] MiB per physical subcore");
+        }
+    }
 
     // Throws if any diagnostic flag is enabled but `output_prefix` is empty,
     // or if a ring sizing override violates the ring buffer's constraints.
@@ -142,6 +151,7 @@ struct alignas(uint64_t) CallConfig {
                 "enable_scope_stats is enabled"
             );
         }
+        validate_l0_ring_size_mib(l0_ring_size_mib);
         runtime_env.validate();
     }
 };

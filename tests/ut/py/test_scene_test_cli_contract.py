@@ -342,6 +342,8 @@ def test_dep_gen_extension_hook_uses_the_shared_multi_round_gate() -> None:
 def test_thin_pytest_wrapper_forwards_the_shared_cli_contract() -> None:
     options = {
         "--rounds": 7,
+        "--enable-l0-swimlane": True,
+        "--l0-ring-size-mib": 96,
         "--skip-golden": True,
         "--enable-chip-swimlane": 3,
         "--dump-args": 2,
@@ -356,7 +358,8 @@ def test_thin_pytest_wrapper_forwards_the_shared_cli_contract() -> None:
         "rounds": 7,
         "skip_golden": True,
         "enable_chip_swimlane": 3,
-        "enable_l0_swimlane": False,
+        "enable_l0_swimlane": True,
+        "l0_ring_size_mib": 96,
         "dump_args": 2,
         "enable_pmu": 4,
         "enable_dep_gen": True,
@@ -414,11 +417,14 @@ def test_a5_prepared_callable_passes_l0_to_each_run(tmp_path, monkeypatch) -> No
         object(),
         scene.CASES[0],
         enable_l0_swimlane=True,
+        l0_ring_size_mib=96,
         output_prefix=str(tmp_path),
     )
 
     configs = [call.kwargs["config"] for call in chip.run.call_args_list]
-    assert [(cfg.enable_l0_swimlane, cfg.output_prefix) for cfg in configs] == [(True, str(tmp_path))] * 3
+    assert [(cfg.enable_l0_swimlane, cfg.l0_ring_size_mib, cfg.output_prefix) for cfg in configs] == [
+        (True, 96, str(tmp_path))
+    ] * 3
 
 
 def test_run_class_cases_reports_the_failing_case_name() -> None:
@@ -519,6 +525,7 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
         skip_golden=False,
         enable_chip_swimlane=4,
         enable_l0_swimlane=True,
+        l0_ring_size_mib=96,
         dump_args=3,
         enable_pmu=5,
         enable_dep_gen=True,
@@ -542,6 +549,7 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
     command = commands[0]
     assert command[command.index("--enable-chip-swimlane") + 1] == "4"
     assert "--enable-l0-swimlane" in command
+    assert command[command.index("--l0-ring-size-mib") + 1] == "96"
     assert command[command.index("--dump-args") + 1] == "3"
     assert command[command.index("--enable-pmu") + 1] == "5"
     assert "--enable-dep-gen" in command

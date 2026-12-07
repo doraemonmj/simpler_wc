@@ -336,6 +336,12 @@ def pytest_addoption(parser):
         "1=AICore timing, 2=+dispatch/fanout, 3=+sched phases, 4=+orch phases",
     )
     parser.addoption(
+        "--l0-ring-size-mib",
+        type=int,
+        default=0,
+        help="A5 TMR L0 ring payload per physical sub-core in MiB. Zero selects the default of 32 MiB.",
+    )
+    parser.addoption(
         "--enable-l0-swimlane",
         action="store_true",
         default=False,
@@ -1125,6 +1131,7 @@ def _strip_value_options(args, options):
 _RESOURCE_CHILD_VALUE_OPTIONS = (
     ("--rounds", 1),
     ("--enable-chip-swimlane", 0),
+    ("--l0-ring-size-mib", 0),
     ("--dump-args", "off"),
     ("--enable-pmu", 0),
 )

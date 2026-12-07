@@ -1009,6 +1009,9 @@ std::optional<int> DeviceRunner::progress_execution_proofs(ActiveExecution &acti
 
 int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
     if (l0_capture_collector_ != nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    const auto requested = static_cast<uint32_t>(prepared.config.l0_ring_size_mib);
+    const L0RingSize size{requested ? requested : L0RingSize::kDefaultMiB};
+    if (!size.valid()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     l0_capture_active_.store(true, std::memory_order_release);
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
@@ -1020,9 +1023,12 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
             },
             [this](void *ptr) {
                 return mem_alloc_.free(ptr);
-            }
+            },
+            size
         );
         if (rc == 0) rc = l0_capture_collector_->start_run(prepared.identity, prepared.dfx.output_prefix);
+    } catch (const std::bad_alloc &) {
+        rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     } catch (const std::exception &error) {
         LOG_WARN("L0 setup failed: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
@@ -1039,9 +1045,10 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
     }
     if (rc == PTO_RUNTIME_ERR_INVALID_STATE) return rc;
     if (rc != 0) {
-        LOG_WARN("L0 setup failed (%d); continuing without L0 capture", rc);
         l0_capture_collector_.reset();
         l0_capture_active_.store(false, std::memory_order_release);
+        if (requested && rc == SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE) return rc;
+        LOG_WARN("L0 setup failed (%d); continuing without L0 capture", rc);
         prepared.dfx.enable_l0_swimlane = false;
         prepared.kernel_args.args.enable_profiling_flag &= ~SIMPLER_DFX_FLAG_L0_SWIMLANE;
     }

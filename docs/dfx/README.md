@@ -53,6 +53,11 @@ writes `manifest.json` under the run's output prefix. The host opens the
 device-wide L0 channels before submitting the run. If either run requests L0,
 the worker launches the successor separately after the predecessor finishes.
 
+Set `--l0-ring-size-mib 96` alongside `--enable-l0-swimlane` to request a
+96 MiB payload ring per physical sub-core. The Python equivalent is
+`config.l0_ring_size_mib = 96`. Zero selects the default 32 MiB.
+Explicit sizes are whole MiB from 1 to 4095, subject to available device memory.
+
 Set `OUTPUT_PREFIX` to the capture's output prefix. This command decodes run
 epoch 1 and writes a Chrome Trace Event JSON file.
 

@@ -511,6 +511,7 @@ def _build_config(
     *,
     enable_chip_swimlane: int,
     enable_l0_swimlane: bool,
+    l0_ring_size_mib: int,
     dump_args: int,
     enable_pmu: int,
     enable_dep_gen: bool,
@@ -523,6 +524,7 @@ def _build_config(
     config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
     config.enable_chip_swimlane = enable_chip_swimlane
     config.enable_l0_swimlane = enable_l0_swimlane
+    config.l0_ring_size_mib = l0_ring_size_mib
     config.enable_dump_args = dump_args
     config.enable_pmu = enable_pmu
     config.enable_dep_gen = enable_dep_gen
@@ -570,6 +572,7 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
     seq_len: int = 3500,
     enable_chip_swimlane: int = 0,
     enable_l0_swimlane: bool = False,
+    l0_ring_size_mib: int = 0,
     dump_args: int = 0,
     enable_pmu: int = 0,
     enable_dep_gen: bool = False,
@@ -662,6 +665,7 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
             runtime_env,
             enable_chip_swimlane=diagnostics.chip_swimlane,
             enable_l0_swimlane=enable_l0_swimlane,
+            l0_ring_size_mib=l0_ring_size_mib,
             dump_args=diagnostics.dump_args,
             enable_pmu=diagnostics.pmu,
             enable_dep_gen=diagnostics.dep_gen,
@@ -702,6 +706,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--seq-len", type=int, default=3500)
     parser.add_argument("--enable-chip-swimlane", nargs="?", const=4, type=int, default=0)
     parser.add_argument("--enable-l0-swimlane", action="store_true")
+    parser.add_argument("--l0-ring-size-mib", type=int, default=0, help="L0 ring size in MiB per physical subcore")
     parser.add_argument("--dump-args", nargs="?", const=1, type=int, default=0)
     parser.add_argument("--enable-pmu", nargs="?", const=2, type=int, default=0)
     parser.add_argument("--enable-dep-gen", action="store_true")
@@ -730,6 +735,7 @@ def main(argv=None, *, case_name: str | None = None, **overrides) -> int:
         seq_len=cli.seq_len,
         enable_chip_swimlane=cli.enable_chip_swimlane,
         enable_l0_swimlane=cli.enable_l0_swimlane,
+        l0_ring_size_mib=cli.l0_ring_size_mib,
         dump_args=cli.dump_args,
         enable_pmu=cli.enable_pmu,
         enable_dep_gen=cli.enable_dep_gen,

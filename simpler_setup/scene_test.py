@@ -168,7 +168,7 @@ def log_torch_backend_autoload_once() -> None:
 def standalone_pytest_options(request) -> dict:
     """Forward the common scene-test CLI surface through a thin pytest wrapper."""
     getoption = request.config.getoption
-    return {
+    options = {
         "rounds": getoption("--rounds", default=1),
         "skip_golden": getoption("--skip-golden", default=False),
         "enable_chip_swimlane": getoption("--enable-chip-swimlane", default=0),
@@ -179,6 +179,10 @@ def standalone_pytest_options(request) -> dict:
         "enable_scope_stats": getoption("--enable-scope-stats", default=False),
         "enable_swimlane_overhead": getoption("--enable-swimlane-overhead", default=False),
     }
+    size = getoption("--l0-ring-size-mib", default=0)
+    if options["enable_l0_swimlane"] and size:
+        options["l0_ring_size_mib"] = size
+    return options
 
 
 def _pto_isa_compile_cache_token() -> str:
@@ -1687,6 +1691,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     enable_dep_gen,
     enable_scope_stats,
     enable_swimlane_overhead=False,
+    l0_ring_size_mib=0,
 ):
     """Execute a pre-filtered list of cases for one class (layers 5-6).
 
@@ -1696,6 +1701,8 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     fail-fast vs collect semantics.
     """
     l0_options = {"enable_l0_swimlane": True} if enable_l0_swimlane else {}
+    if enable_l0_swimlane and l0_ring_size_mib:
+        l0_options["l0_ring_size_mib"] = l0_ring_size_mib
     cls_name = type(cls_inst).__name__
     callable_spec = getattr(type(cls_inst), "CALLABLE", None)
     framework_diagnostics = not getattr(cls_inst, "MANAGES_DIAGNOSTICS", False)
@@ -2178,6 +2185,7 @@ class SceneTestCase:
         enable_scope_stats=False,
         *,
         output_prefix="",
+        l0_ring_size_mib=0,
     ):
         from simpler.task_interface import CallConfig  # noqa: PLC0415
 
@@ -2195,6 +2203,7 @@ class SceneTestCase:
         config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
         config.enable_chip_swimlane = enable_chip_swimlane
         config.enable_l0_swimlane = enable_l0_swimlane
+        config.l0_ring_size_mib = l0_ring_size_mib
         config.enable_dump_args = enable_dump_args
         config.enable_pmu = enable_pmu  # 0=disabled, >0=enabled with event type
         config.enable_dep_gen = enable_dep_gen
@@ -2238,8 +2247,11 @@ class SceneTestCase:
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        l0_ring_size_mib=0,
     ):
         l0_options = {"enable_l0_swimlane": True} if enable_l0_swimlane else {}
+        if enable_l0_swimlane and l0_ring_size_mib:
+            l0_options["l0_ring_size_mib"] = l0_ring_size_mib
         if self._st_level == 2:
             self._run_and_validate_l2(
                 worker,
@@ -2286,6 +2298,7 @@ class SceneTestCase:
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        l0_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
@@ -2344,6 +2357,7 @@ class SceneTestCase:
                     config_dict,
                     enable_chip_swimlane=enable_chip_swimlane,
                     enable_l0_swimlane=enable_l0_swimlane,
+                    l0_ring_size_mib=l0_ring_size_mib,
                     enable_dump_args=enable_dump_args,
                     enable_pmu=enable_pmu,
                     enable_dep_gen=enable_dep_gen,
@@ -2375,6 +2389,7 @@ class SceneTestCase:
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
+        l0_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
@@ -2429,6 +2444,7 @@ class SceneTestCase:
                     config_dict,
                     enable_chip_swimlane=enable_chip_swimlane,
                     enable_l0_swimlane=enable_l0_swimlane,
+                    l0_ring_size_mib=l0_ring_size_mib,
                     enable_dump_args=enable_dump_args,
                     enable_pmu=enable_pmu,
                     enable_dep_gen=enable_dep_gen,
@@ -2552,6 +2568,7 @@ class SceneTestCase:
             skip_golden=skip_golden,
             enable_chip_swimlane=enable_chip_swimlane,
             enable_l0_swimlane=enable_l0_swimlane,
+            l0_ring_size_mib=request.config.getoption("--l0-ring-size-mib", default=0),
             enable_dump_args=enable_dump_args,
             enable_pmu=enable_pmu,
             enable_dep_gen=enable_dep_gen,
@@ -2636,6 +2653,12 @@ class SceneTestCase:
             metavar="PERF_LEVEL",
             help="Enable chip swimlane. Bare flag=level 4 (full). "
             "1=AICore timing, 2=+dispatch/fanout, 3=+sched phases, 4=+orch phases",
+        )
+        parser.add_argument(
+            "--l0-ring-size-mib",
+            type=int,
+            default=0,
+            help="A5 TMR L0 ring payload per physical sub-core in MiB. Zero selects the default of 32 MiB.",
         )
         parser.add_argument(
             "--enable-l0-swimlane",
@@ -2885,6 +2908,7 @@ class SceneTestCase:
                                 skip_golden=args.skip_golden,
                                 enable_chip_swimlane=args.enable_chip_swimlane,
                                 enable_l0_swimlane=args.enable_l0_swimlane,
+                                l0_ring_size_mib=args.l0_ring_size_mib,
                                 enable_dump_args=args.dump_args,
                                 enable_pmu=args.enable_pmu,
                                 enable_dep_gen=args.enable_dep_gen,
@@ -2929,6 +2953,8 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         common += ["--enable-chip-swimlane", str(args.enable_chip_swimlane)]
     if args.enable_l0_swimlane:
         common.append("--enable-l0-swimlane")
+    if args.l0_ring_size_mib:
+        common += ["--l0-ring-size-mib", str(args.l0_ring_size_mib)]
     if args.dump_args:
         common += ["--dump-args", str(args.dump_args)]
     if args.enable_pmu:

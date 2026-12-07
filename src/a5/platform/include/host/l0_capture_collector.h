@@ -27,6 +27,15 @@
 #include "common/l0_profiling.h"
 #include "worker/native_run_execution.h"
 
+// The programmed length excludes the DMA headroom for the last record.
+struct L0RingSize {
+    static constexpr uint32_t kDefaultMiB = 32;
+    uint32_t mib{kDefaultMiB};
+    bool valid() const;
+    constexpr uint32_t length() const { return mib << 20; }
+    constexpr uint32_t capacity() const { return length() + L0_DFX_TAIL_HEADROOM_BYTES; }
+};
+
 class L0CaptureSession {
 public:
     using Alloc = std::function<void *(size_t)>;
@@ -37,9 +46,9 @@ public:
     L0CaptureSession(const L0CaptureSession &) = delete;
     L0CaptureSession &operator=(const L0CaptureSession &) = delete;
 
-    int arm(int device_id, int core_count, uint64_t reg_addr_table, uint64_t run_epoch, Alloc alloc, Free free);
-    static constexpr uint32_t kRingLength = 32u << 20;
-    static constexpr uint32_t kRingCapacity = kRingLength + L0_DFX_TAIL_HEADROOM_BYTES;
+    int
+    arm(int device_id, int core_count, uint64_t reg_addr_table, uint64_t run_epoch, Alloc alloc, Free free,
+        L0RingSize size = {});
     const std::vector<void *> &buffers() const { return buffers_; }
     L0ConfigArgs config_args(uint64_t dfx_shm) const;
     int start_capture_channels();
@@ -67,6 +76,7 @@ private:
     uint64_t aic_frequency_hz_{0};
     uint64_t aiv_frequency_hz_{0};
     uint64_t reg_addr_table_{0};
+    L0RingSize ring_size_;
     Free free_;
     std::vector<void *> buffers_;
     std::vector<L0CoreRegSnapshot> configured_snapshots_;
@@ -95,7 +105,7 @@ public:
 
     int initialize(
         const NativeRunIdentity &identity, int device_id, int core_count, uint64_t register_table, Alloc alloc_cb,
-        Free free_cb
+        Free free_cb, L0RingSize size = {}
     );
     int start_run(const NativeRunIdentity &identity, const std::string &output_prefix);
     int close_run(

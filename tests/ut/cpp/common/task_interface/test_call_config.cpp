@@ -47,6 +47,19 @@ TEST(CallConfig, RuntimeEnvDefaultsAreUnset) {
     EXPECT_NO_THROW(cfg.validate());
 }
 
+TEST(CallConfig, L0RingSizeFitsThePerCoreByteLength) {
+    CallConfig cfg;
+    EXPECT_EQ(cfg.l0_ring_size_mib, 0);
+    for (int32_t size : {0, 128, 4095}) {
+        cfg.l0_ring_size_mib = size;
+        EXPECT_NO_THROW(cfg.validate());
+    }
+    for (int32_t size : {-1, 4096}) {
+        cfg.l0_ring_size_mib = size;
+        EXPECT_THROW(cfg.validate(), std::invalid_argument);
+    }
+}
+
 TEST(CallConfig, ValidRuntimeEnvPasses) {
     CallConfig cfg;
     // A broadcast scalar arrives here as every entry set to the same value...
