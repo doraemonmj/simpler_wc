@@ -210,7 +210,7 @@ def test_standalone_driver_keeps_one_device_fixture_across_rounds(monkeypatch, p
 def test_a2a3_qwen_refuses_l0_before_building(runtime: str) -> None:
     driver = _load_driver(f"examples/a2a3/{runtime}/qwen3_14b_decode/main.py")
     with pytest.raises(ValueError, match="--enable-l0-swimlane.*A5"):
-        driver.main(["-p", "a2a3", "--enable-l0-swimlane"])
+        driver.main(["-p", "a2a3", "--enable-l0-swimlane", "--l0-ring-size-mib", "64"])
 
 
 @pytest.mark.parametrize(

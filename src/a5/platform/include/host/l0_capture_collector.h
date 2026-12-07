@@ -27,6 +27,34 @@
 #include "common/l0_profiling.h"
 #include "worker/native_run_execution.h"
 
+// One set of BIU channels per device runner, shared by its TMR capture slots.
+class L0CaptureChannels {
+public:
+    L0CaptureChannels() = default;
+    ~L0CaptureChannels() { close(); }
+    L0CaptureChannels(const L0CaptureChannels &) = delete;
+    L0CaptureChannels &operator=(const L0CaptureChannels &) = delete;
+
+    int open(int device_id);
+    int close(bool abandon = false) noexcept;
+    bool unresolved() const { return channels_unresolved_; }
+    bool active() const { return hal_handle_ != nullptr && !channels_unresolved_; }
+    uint64_t aic_frequency_hz() const { return aic_frequency_hz_; }
+    uint64_t aiv_frequency_hz() const { return aiv_frequency_hz_; }
+
+private:
+    int start_channels();
+    int hal_device_id_{-1};
+    int logical_device_id_{-1};
+    uint64_t aic_frequency_hz_{0};
+    uint64_t aiv_frequency_hz_{0};
+    void *hal_handle_{nullptr};
+    int (*prof_start_)(unsigned int, unsigned int, struct prof_start_para *){nullptr};
+    int (*prof_stop_)(unsigned int, unsigned int){nullptr};
+    std::vector<unsigned int> channels_started_;
+    bool channels_unresolved_{false};
+};
+
 // The programmed length excludes the DMA headroom for the last record.
 struct L0RingSize {
     static constexpr uint32_t kDefaultMiB = 32;
@@ -46,89 +74,80 @@ public:
     L0CaptureSession(const L0CaptureSession &) = delete;
     L0CaptureSession &operator=(const L0CaptureSession &) = delete;
 
-    int
-    arm(int device_id, int core_count, uint64_t reg_addr_table, uint64_t run_epoch, Alloc alloc, Free free,
-        L0RingSize size = {});
+    int reserve(
+        int device_id, int core_count, L0RingSize size, Alloc alloc, Free free,
+        const std::vector<void *> *paired_rings = nullptr
+    );
+    L0RingSize ring_size() const { return ring_size_; }
     const std::vector<void *> &buffers() const { return buffers_; }
     L0ConfigArgs config_args(uint64_t dfx_shm) const;
-    int start_capture_channels();
-    int read_terminal_snapshot();
-    int verify_terminal_status() const;
+    int reset_epoch(uint64_t run_epoch, uint64_t register_table);
+    int read_terminal_snapshot(const std::atomic<bool> *abandon = nullptr);
     bool terminal_range(size_t core, L0RingRange *range) const;
-    int stop_producer();
-    // A poisoned device must be reset by the caller; true skips HAL stops and device frees.
+    bool copied_snapshots(size_t core, L0CoreRegSnapshot &start, L0CoreEndSnapshot &end) const;
     int reset(bool abandon_device_resources = false) noexcept;
-    bool active() const { return hal_device_id_ >= 0; }
-    bool channels_unresolved() const { return channels_unresolved_; }
+    bool active() const { return device_id_ >= 0; }
+    int device_id() const { return device_id_; }
     bool device_io_failed() const { return device_io_failed_; }
     uint64_t run_epoch() const { return run_epoch_; }
-    uint64_t aic_frequency_hz() const { return aic_frequency_hz_; }
-    uint64_t aiv_frequency_hz() const { return aiv_frequency_hz_; }
 
 private:
-    int start_channels();
-    int stop_channels() noexcept;
-    void release_channel_handles() noexcept;
-    int release_buffers(bool abandon) noexcept;
-
-    int hal_device_id_{-1};
+    int device_id_{-1};
     uint64_t run_epoch_{0};
-    uint64_t aic_frequency_hz_{0};
-    uint64_t aiv_frequency_hz_{0};
     uint64_t reg_addr_table_{0};
-    L0RingSize ring_size_;
     Free free_;
+    L0RingSize ring_size_;
+    bool owns_rings_{true};
     std::vector<void *> buffers_;
     std::vector<L0CoreRegSnapshot> configured_snapshots_;
     std::vector<L0CoreEndSnapshot> terminal_snapshots_;
     void *addr_table_{nullptr};
     void *snapshots_{nullptr};
     void *end_snapshots_{nullptr};
-    void *hal_handle_{nullptr};
-    int (*prof_start_)(unsigned int, unsigned int, struct prof_start_para *){nullptr};
-    int (*prof_stop_)(unsigned int, unsigned int){nullptr};
-    std::vector<unsigned int> channels_started_;
-    bool channels_unresolved_{false};
     bool device_io_failed_{false};
 };
 
-// Capture resources belong to one run; GM is read after sampling stops.
+// Each slot retains one run-sized GM allocation until runner teardown.
 class L0CaptureCollector {
 public:
     using Alloc = L0CaptureSession::Alloc;
     using Free = L0CaptureSession::Free;
 
     L0CaptureCollector() = default;
-    ~L0CaptureCollector() = default;
+    ~L0CaptureCollector() { finalize_capture(false); }
     L0CaptureCollector(const L0CaptureCollector &) = delete;
     L0CaptureCollector &operator=(const L0CaptureCollector &) = delete;
 
-    int initialize(
-        const NativeRunIdentity &identity, int device_id, int core_count, uint64_t register_table, Alloc alloc_cb,
-        Free free_cb, L0RingSize size = {}
+    int reserve_slot(
+        int device_id, int core_count, L0RingSize size, Alloc alloc_cb, Free free_cb,
+        const std::vector<void *> *paired_rings = nullptr
     );
-    int start_run(const NativeRunIdentity &identity, const std::string &output_prefix);
-    int close_run(
-        const NativeRunIdentity &identity, bool device_execution_complete, const std::function<int()> &synchronize
-    );
+    int prepare_slot(const NativeRunIdentity &identity, uint64_t register_table);
+    int
+    start_slot(const NativeRunIdentity &identity, const std::string &output_prefix, const L0CaptureChannels &channels);
+    int collect_slot(const NativeRunIdentity &identity, const std::atomic<bool> *abandon = nullptr);
+    int withdraw_slot(const NativeRunIdentity &identity, bool session_stopped = false);
     void finalize_capture(bool abandon_device_resources);
     int configure_run(const NativeRunIdentity &identity, const std::function<int(L0ConfigArgs &)> &launch);
-    bool capture_active() const { return capture_active_.load(std::memory_order_acquire); }
 
-    int begin_run(const std::filesystem::path &output_dir);
     bool device_io_failed() const { return device_io_failed_.load(std::memory_order_acquire); }
 
 private:
-    int init(Alloc alloc_cb);
-    int copy_terminal_ranges();
-    bool finish_output(bool terminal_status_ok);
+    int reset_shm();
+    int open_output();
+    bool terminal_observed(const L0BufferState &state) const;
+    int collect_retired_buffers(const std::atomic<bool> *abandon);
+    int copy_terminal_ranges(const std::atomic<bool> *abandon);
+    bool finish_output(bool copy_ok);
     // Caller holds capture_mutex_; release follows producer completion or abandonment.
     int release_capture(bool abandon_device_resources);
+    void end_epoch();
     L0CaptureSession session_;
     Free free_;
     std::mutex capture_mutex_;
     std::optional<NativeRunIdentity> capture_owner_;
-    std::atomic<bool> capture_active_{false};
+    uint64_t aic_frequency_hz_{0};
+    uint64_t aiv_frequency_hz_{0};
     struct CoreOutput {
         std::ofstream raw;
         uint64_t bytes{0};
@@ -143,8 +162,8 @@ private:
     size_t shm_size_{0};
     std::vector<CoreOutput> outputs_;
     bool output_failed_{false};
-    bool sampler_stop_pending_{false};
+    bool terminal_pending_{false};
+    bool continuous_{false};
     std::filesystem::path output_dir_;
-    bool initialized_{false};
     std::atomic<bool> device_io_failed_{false};
 };

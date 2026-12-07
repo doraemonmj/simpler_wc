@@ -424,8 +424,9 @@ int DeviceRunner::prepare_execution(
     std::unique_ptr<PreparedExecution> *prepared
 ) {
     if (prepared == nullptr || *prepared != nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    if (config.enable_l0_swimlane && std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer") {
-        LOG_ERROR("L0 swimlane capture is supported only by the A5 tensormap_and_ringbuffer runtime");
+    const std::string_view runtime_name = SIMPLER_RUNTIME_NAME;
+    if (config.enable_l0_swimlane && runtime_name != "tensormap_and_ringbuffer" && runtime_name != "host_build_graph") {
+        LOG_ERROR("Unsupported A5 runtime for L0 swimlane capture: %s", SIMPLER_RUNTIME_NAME);
         return PTO_RUNTIME_ERR_UNSUPPORTED;
     }
     auto execution = std::make_unique<PreparedExecution>(identity, runtime, config, pipeline_slot);
@@ -446,7 +447,7 @@ int DeviceRunner::prepare_execution(
     // turns the rest of an xdist worker session's tests from a slow, confusing
     // failure cascade into a single fast, self-explanatory error; the runner is
     // then recovered at finalize.
-    if (device_unusable_.load(std::memory_order_acquire)) {
+    if (!can_accept_run()) {
         LOG_ERROR(
             "DeviceRunner marked unusable by a prior AICore failure; refusing to enqueue. "
             "A soft reset does not clear the poison on a5; finalize() will force-reset "
@@ -600,6 +601,11 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         return LaunchTransactionResult{PTO_RUNTIME_ERR_INVALID_STATE, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
+    if (prepared.dfx.l0_swimlane_enabled()) {
+        const int rc = validate_l0_ring_size(prepared.config.l0_ring_size_mib);
+        if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
+    }
+
     prepared.streams =
         execution_mode_latch_.is_kernel() ? borrowed_run_streams() : RunStreams{stream_aicpu_, stream_aicore_};
     if (prepared.caller_stream != nullptr) prepared.streams.aicpu = prepared.caller_stream;
@@ -607,7 +613,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
     const auto submit_kernel = [&](auto &&submit) -> int {
         if (streams.aicore != stream_aicore_) return submit();
         std::lock_guard<std::mutex> lock(calendar_submit_mu_);
-        if (device_unusable_.load(std::memory_order_acquire)) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (!can_accept_run()) return PTO_RUNTIME_ERR_INVALID_STATE;
         return submit();
     };
 
@@ -665,7 +671,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                                    SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
                                    collect_rc;
                     }
-                    // dep_gen admits last and rolls the others back itself, for the
+                    // dep_gen rolls earlier admissions back on refusal, for the
                     // same reason: an export slot held by a run that never reaches
                     // a boundary is never given back. Through the same undo the
                     // all-or-nothing guard takes, so a decline here neither wakes its
@@ -678,19 +684,18 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                                    SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
                                    dep_rc;
                     }
-                    // Every owner has now admitted this run, so each one's bank is
-                    // reserved and its address is resolvable. Written here rather
-                    // than during arming because dep_gen admits last, and a run
-                    // whose arming resolved an address it was later refused would
-                    // hand the device a bank it does not hold.
+                    if (prepared.dfx.l0_swimlane_enabled()) {
+                        if (int l0_rc = start_l0_capture(prepared); l0_rc != 0) {
+                            undo_admission_attempt(prepared.dfx, prepared.identity.run_epoch);
+                            return l0_rc;
+                        }
+                    }
+                    // All enabled owners now hold their own run's backing.
                     resolve_run_terminal_banks(prepared.dfx, prepared.identity.run_epoch, prepared.kernel_args);
                     // The resident copy, which the serial non-retained path reads at
                     // its own close.
                     if (!core_types.empty()) {
                         chip_swimlane_collector_.set_core_types(core_types.data(), num_aicore);
-                    }
-                    if (prepared.dfx.l0_swimlane_enabled()) {
-                        if (int l0_rc = start_l0_capture(prepared); l0_rc != 0) return l0_rc;
                     }
                 }
 
@@ -1008,97 +1013,149 @@ std::optional<int> DeviceRunner::progress_execution_proofs(ActiveExecution &acti
 }
 
 int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
-    if (l0_capture_collector_ != nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
-    const auto requested = static_cast<uint32_t>(prepared.config.l0_ring_size_mib);
-    const L0RingSize size{requested ? requested : L0RingSize::kDefaultMiB};
-    if (!size.valid()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    l0_capture_active_.store(true, std::memory_order_release);
+    const bool retained = retains_runs();
     int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
-        l0_capture_collector_ = std::make_unique<L0CaptureCollector>();
-        rc = l0_capture_collector_->initialize(
-            prepared.identity, device_id_, PLATFORM_MAX_CORES, prepared.kernel_args.args.regs,
-            [this](size_t bytes) {
-                return mem_alloc_.alloc(bytes);
-            },
-            [this](void *ptr) {
-                return mem_alloc_.free(ptr);
-            },
-            size
-        );
-        if (rc == 0) rc = l0_capture_collector_->start_run(prepared.identity, prepared.dfx.output_prefix);
+        // On a borrowed context the submitter is already bound to the caller's
+        // context. The retained writer must use that same context for GM reads.
+        rtContext_t context = owned_context_;
+        rc = retained && context == nullptr ? rtCtxGetCurrent(&context) : 0;
+        if (rc == 0) {
+            rc = l0_runs_.initialize(
+                retained, device_id_, PLATFORM_MAX_CORES, prepared.kernel_args.args.regs,
+                [this](size_t bytes) {
+                    return mem_alloc_.alloc(bytes);
+                },
+                [this](void *ptr) {
+                    return mem_alloc_.free(ptr);
+                },
+                [context]() -> int {
+                    return context != nullptr ? rtCtxSetCurrent(context) : PTO_RUNTIME_ERR_INVALID_STATE;
+                },
+                [this] {
+                    note_diagnostic_credit_released();
+                },
+                [this] {
+                    return stop_l0_session();
+                }
+            );
+        }
+        if (rc == 0)
+            rc = l0_runs_.run_begin(prepared.identity, prepared.dfx.output_prefix, prepared.config.l0_ring_size_mib);
     } catch (const std::bad_alloc &) {
         rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     } catch (const std::exception &error) {
         LOG_WARN("L0 setup failed: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (rc != 0 && rc != PTO_RUNTIME_ERR_INVALID_STATE && l0_capture_collector_ != nullptr) {
-        l0_capture_collector_->finalize_capture(false);
-    }
-    if (l0_capture_collector_ != nullptr && l0_capture_collector_->device_io_failed()) {
+    if (l0_runs_.poisoned()) {
         if (rc == 0) rc = PTO_RUNTIME_ERR_INVALID_STATE;
         mark_device_unusable(rc);
         stop_shared_collectors_for_device_failure();
         dep_gen_collector_.stop_for_device_failure();
         return rc;
     }
-    if (rc == PTO_RUNTIME_ERR_INVALID_STATE) return rc;
-    if (rc != 0) {
-        l0_capture_collector_.reset();
-        l0_capture_active_.store(false, std::memory_order_release);
-        if (requested && rc == SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE) return rc;
-        LOG_WARN("L0 setup failed (%d); continuing without L0 capture", rc);
-        prepared.dfx.enable_l0_swimlane = false;
-        prepared.kernel_args.args.enable_profiling_flag &= ~SIMPLER_DFX_FLAG_L0_SWIMLANE;
-    }
+    const bool requested_allocation_failed =
+        prepared.config.l0_ring_size_mib != 0 && rc == SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+    if (rc == 0 || retained || rc == PTO_RUNTIME_ERR_INVALID_STATE || rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT ||
+        requested_allocation_failed || rc == SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL)
+        return rc;
+
+    // Deliver the collection error after the business kernels and their output copy.
+    LOG_WARN(
+        "L0 setup failed for run %llu (%d); continuing without L0 capture",
+        static_cast<unsigned long long>(prepared.identity.run_epoch), rc
+    );
+    prepared.dfx.enable_l0_swimlane = false;
+    prepared.kernel_args.args.enable_profiling_flag &= ~SIMPLER_DFX_FLAG_L0_SWIMLANE;
     return 0;
+}
+
+bool DeviceRunner::withdraw_l0_run(uint64_t epoch) noexcept {
+    try {
+        return l0_runs_.withdraw(epoch);
+    } catch (...) {
+        mark_device_unusable(PTO_RUNTIME_ERR_INTERNAL);
+        return false;
+    }
+}
+
+int DeviceRunner::launch_l0_payload(rtStream_t stream, const L0ConfigArgs &config) {
+    InitArgs args{};
+    args.l0_capture = config;
+    return launch_aicpu_payload(stream, &args, sizeof(args), host::KernelNames::InitName, 1);
 }
 
 int DeviceRunner::launch_l0_config(PreparedExecution &prepared, LaunchProgressSink &sink) {
     if (!prepared.dfx.l0_swimlane_enabled()) return 0;
-    return l0_capture_collector_->configure_run(prepared.identity, [&](L0ConfigArgs &config) {
-        InitArgs args{};
-        args.l0_capture = config;
-        const int rc =
-            launch_aicpu_payload(prepared.streams.aicpu, &args, sizeof(args), host::KernelNames::InitName, 1);
+    return l0_runs_.configure_run(prepared.identity, [&](L0ConfigArgs &config) {
+        const int rc = launch_l0_payload(prepared.streams.aicpu, config);
         if (rc == 0) sink.mark_submitted();
         return rc;
     });
 }
 
-void DeviceRunner::cleanup_l0_capture(PreparedExecution &prepared, bool device_execution_complete) noexcept {
-    if (!prepared.dfx.l0_swimlane_enabled() || l0_capture_collector_ == nullptr || prepared.retirement_device_rc != 0)
-        return;
-    if (!can_accept_run()) l0_capture_collector_->finalize_capture(true);
-    const int rc = l0_capture_collector_->close_run(prepared.identity, device_execution_complete, [&prepared] {
-        if (prepared.streams.aicore != nullptr) {
-            const int rc = aclrtSynchronizeStream(static_cast<aclrtStream>(prepared.streams.aicore));
-            if (rc != 0) return rc;
-        }
-        return prepared.streams.aicpu != nullptr ?
-                   aclrtSynchronizeStream(static_cast<aclrtStream>(prepared.streams.aicpu)) :
-                   0;
-    });
-    if (rc != 0 || l0_capture_collector_->device_io_failed() || !can_accept_run()) {
+int DeviceRunner::stop_l0_session() {
+    // At healthy close all runs and their writers have retired. The runner's
+    // control stream and InitName are still live until finalize_common().
+    rtStream_t stream = static_cast<rtStream_t>(kernel_exec_state_.hidden_stream(KernelStreamKind::Aicpu));
+    if (stream == nullptr) stream = stream_aicpu_;
+    if (stream == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+
+    uint32_t stopped = 0;
+    int rc = 0;
+    void *ack = mem_alloc_.alloc(sizeof(stopped), &rc);
+    if (rc != 0) return rc;
+    if (ack == nullptr) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+
+    L0ConfigArgs config{};
+    config.core_count = 1;
+    config.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    config.dfx_shm = reinterpret_cast<uint64_t>(ack);
+    rc = copy_to_device(ack, &stopped, sizeof(stopped));
+    if (rc == 0) rc = launch_l0_payload(stream, config);
+    if (rc == 0) rc = aclrtSynchronizeStreamWithTimeout(stream, timeout_config_.stream_sync_timeout_ms);
+    if (rc == 0) rc = copy_from_device(&stopped, ack, sizeof(stopped));
+    if (rc != 0 || stopped != 1) {
+        // The allocator keeps the word with the ring backing for fatal cleanup.
+        LOG_ERROR("L0 session stop unconfirmed on device %d (rc=%d, acknowledgement=%u)", device_id_, rc, stopped);
+        return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    return mem_alloc_.free(ack);
+}
+
+int DeviceRunner::close_l0_run(PreparedExecution &prepared, bool device_execution_complete) noexcept {
+    if (!prepared.dfx.l0_swimlane_enabled()) {
+        // Setup can disable the sampler for this run while keeping the original request.
+        return prepared.config.enable_l0_swimlane ? SIMPLER_RUNTIME_ERR_L0_INITIALIZATION : 0;
+    }
+    int rc;
+    try {
+        // Only this run's own fence can hand its slot to the writer. A whole
+        // stream synchronize here would couple its host retirement to later runs.
+        rc = l0_runs_.run_close(prepared.identity, device_execution_complete && can_accept_run());
+    } catch (...) {
+        rc = PTO_RUNTIME_ERR_INTERNAL;
+        // The writer may still hold this run's backing.
+        mark_device_unusable(rc);
+    }
+    if (!can_accept_run()) {
         prepared.retirement_device_rc = rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
         mark_device_unusable(prepared.retirement_device_rc);
         stop_shared_collectors_for_device_failure();
         dep_gen_collector_.stop_for_device_failure();
-    } else if (!l0_capture_collector_->capture_active()) {
-        l0_capture_collector_.reset();
-        l0_capture_active_.store(false, std::memory_order_release);
+        return prepared.retirement_device_rc;
     }
+    return rc;
 }
 
 int DeviceRunner::teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete) {
-    if (prepared.dfx.l0_swimlane_enabled()) {
-        cleanup_l0_capture(prepared, device_execution_complete);
-        if (prepared.retirement_device_rc != 0) return prepared.retirement_device_rc;
-    }
-    return teardown_shared_collectors_after_run(
+    const int l0_rc = close_l0_run(prepared, device_execution_complete);
+    if (prepared.retirement_device_rc != 0) return prepared.retirement_device_rc;
+    const int rc = teardown_shared_collectors_after_run(
         prepared.dfx, prepared.pipeline_slot, prepared.identity.run_epoch, device_execution_complete
     );
+    return rc != 0 ? rc : l0_rc;
 }
 
 int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
@@ -1298,7 +1355,7 @@ void DeviceRunner::emit_device_dep_gen_graph(
 void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched) noexcept {
     if (!prepared.resources_owned) return;
     (void)retire_calendar_fault(prepared, true);
-    if (prepared.dfx.l0_swimlane_enabled()) cleanup_l0_capture(prepared);
+    if (launched && prepared.retirement_device_rc == 0) (void)close_l0_run(prepared, false);
 
     // Before anything is released, and before the poison is read: a queued
     // stream wait naming one of this run's boundaries must not outlive the
@@ -1311,7 +1368,7 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched)
     // The order matters: this call can be what poisons the runner, so reading
     // `device_unusable_` before it would decide the release path from a snapshot
     // taken while the device was still believed healthy.
-    if (!device_unusable_.load(std::memory_order_acquire)) {
+    if (can_accept_run()) {
         discharge_boundary_waits_noexcept(prepared, /*boundaries_complete=*/false);
     }
     clear_whole_operator_boundary(prepared);
@@ -1320,7 +1377,7 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched)
     // block in the driver. Drop host-side ownership instead: the blocks stay
     // quarantined. An owned device's finalize may retire them after a confirmed
     // force reset; a borrowed device's recovery belongs to the caller.
-    const bool abandon = device_unusable_.load(std::memory_order_acquire);
+    const bool abandon = !can_accept_run();
 
     // Collectors stop before device/runtime arguments and register buffers.
     // The collectors' device resources are not per-run, and neither are the
@@ -1399,6 +1456,7 @@ int DeviceRunner::queue_cross_run_wait(
 
 void DeviceRunner::mark_device_unusable(int runtime_rc) {
     device_unusable_.store(true, std::memory_order_release);
+    l0_runs_.stop_for_device_failure();
     if (execution_mode_latch_.is_kernel()) kernel_exec_state_.poison(runtime_rc);
 }
 
@@ -1412,7 +1470,7 @@ int DeviceRunner::quiesce_host_uses() {
     begin_fatal_close();
     stop_shared_collectors_for_device_failure();
     dep_gen_collector_.stop_for_device_failure();
-    if (l0_capture_collector_ != nullptr) l0_capture_collector_->finalize_capture(true);
+    (void)l0_runs_.finish(true);
     // Admission and native host operations are fenced by ChipWorker. A zero
     // result proves last use, not device health or registration retirement.
     // Keep ACL and all backing alive until explicit Host unregistration.
@@ -1625,11 +1683,12 @@ int DeviceRunner::finalize_impl() {
     // Fatal cleanup must not walk poisoned streams, mappings, or allocations.
     // Stop collector threads locally, drain and force-reset the card, then
     // forget the old generation's handles.
-    if (device_unusable_.load(std::memory_order_acquire)) {
+    if (!can_accept_run()) {
+        if (!device_unusable_.load(std::memory_order_acquire)) mark_device_unusable(PTO_RUNTIME_ERR_INVALID_STATE);
         begin_fatal_close();
         stop_shared_collectors_for_device_failure();
         dep_gen_collector_.stop_for_device_failure();
-        if (l0_capture_collector_ != nullptr) l0_capture_collector_->finalize_capture(true);
+        (void)l0_runs_.finish(true);
 
         // force_reset_device() returns 0 only when its post-reset probe confirms
         // the card, so a second pass can recover a poison the first pass could not. A
@@ -1674,8 +1733,6 @@ int DeviceRunner::finalize_impl() {
         }
         abandon_shared_collectors_after_device_reset();
         dep_gen_collector_.abandon_after_device_reset();
-        l0_capture_collector_.reset();
-        l0_capture_active_.store(false, std::memory_order_release);
         int abandon_rc = abandon_common_after_device_failure();
         owned_context_ = nullptr;
         rts_device_ref_ = acl_device_ref_ = false;
@@ -1702,10 +1759,21 @@ int DeviceRunner::finalize_impl() {
                 return rc;
             }
         }
+        // L0 rings are sized for the physical core table and survive logical
+        // collector shape changes. Drain the writer and release them only here,
+        // while their allocator and context are still live.
+        const int l0_rc = l0_runs_.finish(false);
+        if (l0_runs_.poisoned()) {
+            const int failure = l0_rc != 0 ? l0_rc : PTO_RUNTIME_ERR_INVALID_STATE;
+            mark_device_unusable(failure);
+            const int reset_rc = finalize_impl();
+            return reset_rc != 0 ? reset_rc : failure;
+        }
         // A failed terminal release still owns memory in this allocator/context.
         // Preserve both for a later close, before any allocator sweep or reset.
         collector_rc = finalize_collectors();
         if (terminal_backing_retained()) return collector_rc;
+        if (collector_rc == 0) collector_rc = l0_rc;
 
         // Ordinary release failures retain backing for retry. Sticky device errors
         // use the shared owned-reset policy; borrowed contexts never take that path.

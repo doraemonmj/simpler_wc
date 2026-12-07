@@ -407,9 +407,13 @@ def test_swimlane_overhead_allocates_a_diagnostic_output_prefix(monkeypatch) -> 
     assert captured["output_prefix"] == str(output_prefix)
 
 
-def test_a5_prepared_callable_passes_l0_to_each_run(tmp_path, monkeypatch) -> None:
-    prepared = importlib.import_module("tests.st.a5.tensormap_and_ringbuffer.prepared_callable.test_prepared_callable")
-    scene = prepared.TestPreparedCallable()
+@pytest.mark.parametrize(
+    ("runtime", "class_name"),
+    [("tensormap_and_ringbuffer", "TestPreparedCallable"), ("host_build_graph", "TestPreparedCallableHbgA5")],
+)
+def test_a5_prepared_callable_passes_l0_to_each_run(tmp_path, monkeypatch, runtime, class_name) -> None:
+    prepared = importlib.import_module(f"tests.st.a5.{runtime}.prepared_callable.test_prepared_callable")
+    scene = getattr(prepared, class_name)()
     chip = Mock()
     monkeypatch.setattr(prepared, "_compare_outputs", lambda *_: None)
     scene._run_and_validate(

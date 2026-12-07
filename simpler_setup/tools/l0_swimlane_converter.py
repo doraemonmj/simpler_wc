@@ -204,12 +204,13 @@ def convert(run_dir: Path, output: Path, *, record_paths: Iterable[Path] | None 
         if int(core["raw_bytes"]) > 0
     }
     expected_cores = set(expected_sizes)
+    continuous = manifest.get("capture_mode") == "continuous"
     incomplete_cores = sorted(
         int(core["physical_core_id"])
         for core in manifest.get("cores", [])
         if core.get("capture_complete") is False
         or core.get("capture_error", 0) != 0
-        or core.get("producer_stopped", 1) != 1
+        or (core.get("run_retired") != 1 if continuous else core.get("producer_stopped", 1) != 1)
     )
     missing_cores = sorted(expected_cores - exported_cores)
     unexpected_cores = sorted(exported_cores - expected_cores) if manifest else []
@@ -252,6 +253,9 @@ def convert(run_dir: Path, output: Path, *, record_paths: Iterable[Path] | None 
         "raw_byte_mismatches": mismatches,
         "unverified_byte_count_cores": unverified_sizes,
     }
+    if continuous:
+        metadata["capture_mode"] = "continuous"
+        metadata["range_semantics"] = manifest.get("range_semantics")
     output.parent.mkdir(parents=True, exist_ok=True)
     temp = NamedTemporaryFile(
         mode="w", encoding="utf-8", dir=output.parent, prefix=f".{output.name}.", suffix=".tmp", delete=False

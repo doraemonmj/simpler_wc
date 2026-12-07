@@ -339,7 +339,7 @@ def pytest_addoption(parser):
         "--l0-ring-size-mib",
         type=int,
         default=0,
-        help="A5 TMR L0 ring payload per physical sub-core in MiB. Zero selects the default of 32 MiB.",
+        help="A5 TMR L0 ring payload per physical sub-core in MiB. Zero inherits the worker size (initially 32).",
     )
     parser.addoption(
         "--enable-l0-swimlane",

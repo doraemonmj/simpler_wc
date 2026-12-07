@@ -44,13 +44,20 @@ struct L0BiuPerfUserData {
 };
 static_assert(sizeof(L0BiuPerfUserData) == 16);
 
-// halResMap also returns addresses for unavailable blocks. Their L0 registers
-// read back as all ones, including the writable base/length/enable registers.
-// A large WPTR alone is not enough to identify such a slot.
-
 L0CaptureSession::~L0CaptureSession() { reset(); }
 
-int L0CaptureSession::start_channels() {
+int L0CaptureChannels::open(int device_id) {
+    if (device_id < 0 || channels_unresolved_) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (active()) return logical_device_id_ == device_id ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
+    logical_device_id_ = device_id;
+    hal_device_id_ = static_cast<int>(pto::acl_to_hal_device_id(device_id));
+    const int rc = start_channels();
+    if (rc == 0) return 0;
+    const int stop_rc = close();
+    return stop_rc == 0 ? rc : stop_rc;
+}
+
+int L0CaptureChannels::start_channels() {
     channels_started_.reserve(kL0MonitoredClusters.size() * kL0SubCoresPerCluster);
     hal_handle_ = dlopen("libascend_hal.so", RTLD_NOW | RTLD_LOCAL);
     if (hal_handle_ == nullptr) {
@@ -99,9 +106,10 @@ int L0CaptureSession::start_channels() {
     return 0;
 }
 
-int L0CaptureSession::stop_channels() noexcept {
+int L0CaptureChannels::close(bool abandon) noexcept {
     int result = 0;
-    if (prof_stop_ != nullptr) {
+    if (abandon && !channels_started_.empty()) channels_unresolved_ = true;
+    if (!channels_unresolved_ && prof_stop_ != nullptr) {
         for (auto it = channels_started_.rbegin(); it != channels_started_.rend(); ++it) {
             const int rc = prof_stop_(static_cast<unsigned int>(hal_device_id_), *it);
             if (rc != 0) {
@@ -113,87 +121,68 @@ int L0CaptureSession::stop_channels() noexcept {
             }
         }
     }
-    release_channel_handles();
     if (result != 0) channels_unresolved_ = true;
-    return result;
-}
-
-void L0CaptureSession::release_channel_handles() noexcept {
     channels_started_.clear();
     prof_start_ = nullptr;
     prof_stop_ = nullptr;
     if (hal_handle_ != nullptr) dlclose(hal_handle_);
     hal_handle_ = nullptr;
+    hal_device_id_ = logical_device_id_ = -1;
+    aic_frequency_hz_ = aiv_frequency_hz_ = 0;
+    return result;
 }
 
-int L0CaptureSession::release_buffers(bool abandon) noexcept {
+int L0CaptureSession::reset(bool abandon) noexcept {
     int rc = 0;
-    if (!abandon && free_) {
+    if (!abandon && !device_io_failed_ && free_) {
         const auto release = [&](void *ptr) {
             if (ptr != nullptr && rc == 0) rc = free_(ptr);
         };
         release(snapshots_);
         release(end_snapshots_);
         release(addr_table_);
-        for (void *buffer : buffers_)
-            release(buffer);
+        if (owns_rings_) {
+            for (void *buffer : buffers_)
+                release(buffer);
+        }
     }
     snapshots_ = nullptr;
     end_snapshots_ = nullptr;
     addr_table_ = nullptr;
     buffers_.clear();
+    if (rc != 0) device_io_failed_ = true;
+    configured_snapshots_.clear();
+    terminal_snapshots_.clear();
+    device_id_ = -1;
+    run_epoch_ = 0;
+    reg_addr_table_ = 0;
+    free_ = {};
     return rc;
 }
 
-int L0CaptureSession::reset(bool abandon_device_resources) noexcept {
-    if (!active()) return 0;
-    if (channels_unresolved_) abandon_device_resources = true;
-    int rc = 0;
-    // A poisoned device can block inside prof_stop. Its channels and buffers
-    // remain owned by that device generation until the caller resets it.
-    if (abandon_device_resources) {
-        if (!channels_started_.empty()) channels_unresolved_ = true;
-        release_channel_handles();
-    } else {
-        rc = stop_channels();
-        if (rc != 0) abandon_device_resources = true;
-    }
-    const int free_rc = release_buffers(abandon_device_resources);
-    if (free_rc != 0) device_io_failed_ = true;
-    configured_snapshots_.clear();
-    terminal_snapshots_.clear();
-    hal_device_id_ = -1;
-    run_epoch_ = 0;
-    aic_frequency_hz_ = 0;
-    aiv_frequency_hz_ = 0;
-    reg_addr_table_ = 0;
-    free_ = {};
-    return rc != 0 ? rc : free_rc;
-}
-
-int L0CaptureSession::arm(
-    int device_id, int core_count, uint64_t reg_addr_table, uint64_t run_epoch, Alloc alloc, Free free, L0RingSize size
+int L0CaptureSession::reserve(
+    int device_id, int core_count, L0RingSize size, Alloc alloc, Free free, const std::vector<void *> *paired_rings
 ) {
-    if (!size.valid()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (active() || channels_unresolved_ || device_io_failed_ || device_id < 0 || core_count <= 0 ||
-        core_count > PLATFORM_MAX_CORES || reg_addr_table == 0 || !alloc || !free) {
+    if (!size.valid() || (paired_rings && paired_rings->size() != static_cast<size_t>(core_count)))
+        return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    if (active() || device_io_failed_ || device_id < 0 || core_count <= 0 || core_count > PLATFORM_MAX_CORES ||
+        !alloc || !free) {
         return -1;
     }
-    hal_device_id_ = static_cast<int>(pto::acl_to_hal_device_id(device_id));
-    run_epoch_ = run_epoch;
+    device_id_ = device_id;
     ring_size_ = size;
-    reg_addr_table_ = reg_addr_table;
+    owns_rings_ = paired_rings == nullptr;
     free_ = std::move(free);
     buffers_.reserve(static_cast<size_t>(core_count));
     for (int i = 0; i < core_count; ++i) {
-        void *buffer = alloc(ring_size_.capacity());
+        void *buffer = paired_rings ? (*paired_rings)[i] : alloc(size.capacity());
         if (buffer == nullptr) {
-            LOG_ERROR("L0: failed to initialize GM buffer %d/%d", i, core_count);
+            LOG_ERROR("L0: failed to allocate %u bytes for GM ring %d/%d", size.capacity(), i + 1, core_count);
             const int rc = reset();
             return rc != 0 ? rc : SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
         }
         buffers_.push_back(buffer);
-        if (const int rc = rtMemset(buffer, ring_size_.capacity(), 0xDD, ring_size_.capacity()); rc != 0) {
+        if (const int rc = rtMemset(buffer, size.capacity(), 0xDD, size.capacity()); rc != 0) {
             LOG_ERROR("L0: rtMemset GM buffer %d/%d failed: %d", i, core_count, rc);
             device_io_failed_ = true;
             reset(/*abandon_device_resources=*/true);
@@ -213,12 +202,23 @@ int L0CaptureSession::arm(
     addresses.reserve(buffers_.size());
     for (void *buffer : buffers_)
         addresses.push_back(reinterpret_cast<uint64_t>(buffer));
-    int io_rc = profiling_copy_to_device(addr_table_, addresses.data(), table_bytes);
-    if (io_rc == 0) {
-        io_rc = rtMemset(
-            snapshots_, buffers_.size() * sizeof(L0CoreRegSnapshot), 0, buffers_.size() * sizeof(L0CoreRegSnapshot)
-        );
+    const int io_rc = profiling_copy_to_device(addr_table_, addresses.data(), table_bytes);
+    if (io_rc != 0) {
+        device_io_failed_ = true;
+        return io_rc;
     }
+    return 0;
+}
+
+int L0CaptureSession::reset_epoch(uint64_t run_epoch, uint64_t register_table) {
+    if (!active() || device_io_failed_ || register_table == 0) return PTO_RUNTIME_ERR_INVALID_STATE;
+    reg_addr_table_ = register_table;
+    run_epoch_ = run_epoch;
+    configured_snapshots_.clear();
+    terminal_snapshots_.clear();
+    int io_rc = rtMemset(
+        snapshots_, buffers_.size() * sizeof(L0CoreRegSnapshot), 0, buffers_.size() * sizeof(L0CoreRegSnapshot)
+    );
     if (io_rc == 0) {
         io_rc = rtMemset(
             end_snapshots_, buffers_.size() * sizeof(L0CoreEndSnapshot), 0, buffers_.size() * sizeof(L0CoreEndSnapshot)
@@ -231,11 +231,6 @@ int L0CaptureSession::arm(
         return io_rc;
     }
     return 0;
-}
-
-int L0CaptureSession::start_capture_channels() {
-    if (!active() || !channels_started_.empty() || hal_handle_ != nullptr) return -1;
-    return start_channels();
 }
 
 L0ConfigArgs L0CaptureSession::config_args(uint64_t dfx_shm) const {
@@ -253,10 +248,11 @@ L0ConfigArgs L0CaptureSession::config_args(uint64_t dfx_shm) const {
     };
 }
 
-int L0CaptureSession::read_terminal_snapshot() {
+int L0CaptureSession::read_terminal_snapshot(const std::atomic<bool> *abandon) {
     if (!active() || device_io_failed_ || end_snapshots_ == nullptr || snapshots_ == nullptr) return -1;
     // The config snapshot is read back here, at terminal time, so the config
     // launch itself needs no sync: the config payload has long finished by now.
+    if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     configured_snapshots_.resize(buffers_.size());
     const int config_rc = profiling_copy_from_device(
         configured_snapshots_.data(), snapshots_, configured_snapshots_.size() * sizeof(L0CoreRegSnapshot)
@@ -265,25 +261,23 @@ int L0CaptureSession::read_terminal_snapshot() {
         device_io_failed_ = true;
         return config_rc;
     }
+    if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
     terminal_snapshots_.resize(buffers_.size());
     const int terminal_rc = profiling_copy_from_device(
         terminal_snapshots_.data(), end_snapshots_, terminal_snapshots_.size() * sizeof(L0CoreEndSnapshot)
     );
-    if (terminal_rc != 0) device_io_failed_ = true;
+    if (terminal_rc != 0) {
+        terminal_snapshots_.clear();
+        device_io_failed_ = true;
+    }
     return terminal_rc;
 }
 
-int L0CaptureSession::verify_terminal_status() const {
-    if (configured_snapshots_.size() != terminal_snapshots_.size()) return -1;
-    int result = 0;
-    for (size_t core = 0; core < configured_snapshots_.size(); ++core) {
-        const uint32_t expected =
-            l0_slot_unavailable(configured_snapshots_[core]) ? L0_DFX_STATUS_UNAVAILABLE : L0_DFX_STATUS_STAGED;
-        if (terminal_snapshots_[core].reserved == expected) continue;
-        LOG_ERROR("L0 terminal core=%zu status=%u expected=%u", core, terminal_snapshots_[core].reserved, expected);
-        result = -1;
-    }
-    return result;
+bool L0CaptureSession::copied_snapshots(size_t core, L0CoreRegSnapshot &start, L0CoreEndSnapshot &end) const {
+    if (core >= configured_snapshots_.size() || core >= terminal_snapshots_.size()) return false;
+    start = configured_snapshots_[core];
+    end = terminal_snapshots_[core];
+    return true;
 }
 
 bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range) const {
@@ -291,18 +285,22 @@ bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range) const {
     const auto &start = configured_snapshots_[core];
     const auto &end = terminal_snapshots_[core];
     *range = {};
-    if (l0_slot_unavailable(start)) return end.reserved == L0_DFX_STATUS_UNAVAILABLE;
-    if (end.reserved != L0_DFX_STATUS_STAGED) return false;
-    *range = l0_plan_ring_range(
-        start.initial_wptr, start.initial_samp_wrt, end.samp_wrt, end.wptr, ring_size_.length(), ring_size_.capacity()
-    );
+    const bool unavailable = l0_slot_unavailable(start);
+    const uint32_t expected = unavailable ? L0_DFX_STATUS_UNAVAILABLE : L0_DFX_STATUS_STAGED;
+    if (end.reserved != expected) {
+        LOG_ERROR("L0 terminal core=%zu status=%u expected=%u", core, end.reserved, expected);
+        return false;
+    }
+    if (unavailable) return true;
+    if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
+        *range = l0_continuous_ring_range(start, end, ring_size_.length(), ring_size_.capacity());
+    } else {
+        *range = l0_plan_ring_range(
+            start.initial_wptr, start.initial_samp_wrt, end.samp_wrt, end.wptr, ring_size_.length(),
+            ring_size_.capacity()
+        );
+    }
     return range->trustworthy();
-}
-
-int L0CaptureSession::stop_producer() {
-    if (!active()) return -1;
-    if (channels_started_.empty()) return channels_unresolved_ ? -1 : 0;
-    return stop_channels();
 }
 
 // Device address from a device base pointer plus a byte offset, without
@@ -311,131 +309,157 @@ static inline const volatile void *l0_device_offset(const void *base, size_t off
     return reinterpret_cast<const volatile void *>(reinterpret_cast<uintptr_t>(base) + off);
 }
 
-int L0CaptureCollector::initialize(
-    const NativeRunIdentity &identity, int device_id, int core_count, uint64_t register_table, Alloc alloc_cb,
-    Free free_cb, L0RingSize size
+int L0CaptureCollector::reserve_slot(
+    int device_id, int core_count, L0RingSize size, Alloc alloc_cb, Free free_cb,
+    const std::vector<void *> *paired_rings
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (capture_owner_ || device_io_failed()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    capture_owner_ = identity;
-    capture_active_.store(true, std::memory_order_release);
-    free_ = std::move(free_cb);
-    int rc = PTO_RUNTIME_ERR_INTERNAL;
+    if (device_io_failed() || !alloc_cb || !free_cb) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (session_.active()) {
+        return session_.device_id() == device_id && session_.buffers().size() == static_cast<size_t>(core_count) &&
+                       session_.ring_size().mib == size.mib ?
+                   0 :
+                   PTO_RUNTIME_ERR_INVALID_STATE;
+    }
+    int rc;
     try {
-        rc = session_.arm(device_id, core_count, register_table, identity.run_epoch, alloc_cb, free_, size);
-        if (rc == 0) rc = init(std::move(alloc_cb));
-        if (rc == 0) return 0;
+        free_ = std::move(free_cb);
+        rc = session_.reserve(device_id, core_count, size, alloc_cb, free_, paired_rings);
+        if (rc == 0) {
+            shm_size_ = l0_dfx_data_size(static_cast<uint32_t>(core_count));
+            shm_host_.reset(static_cast<uint8_t *>(simpler::platform::aligned_host_alloc(shm_size_)));
+            shm_dev_ = alloc_cb(shm_size_);
+            if (shm_host_ && shm_dev_) return 0;
+            rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+        }
     } catch (const std::bad_alloc &) {
         rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     } catch (const std::exception &error) {
-        LOG_WARN("L0 setup raised an exception: %s", error.what());
+        LOG_WARN("L0 allocation failed: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
     const int release_rc = release_capture(false);
     return release_rc != 0 ? release_rc : rc;
+}
+
+int L0CaptureCollector::prepare_slot(const NativeRunIdentity &identity, uint64_t register_table) {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    if (capture_owner_ || !session_.active() || device_io_failed()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    int rc = session_.reset_epoch(identity.run_epoch, register_table);
+    if (session_.device_io_failed()) device_io_failed_.store(true);
+    if (rc == 0) rc = reset_shm();
+    if (rc == 0) capture_owner_ = identity;
+    return rc;
 }
 
 int L0CaptureCollector::configure_run(
     const NativeRunIdentity &identity, const std::function<int(L0ConfigArgs &)> &launch
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (!capture_owner_ || *capture_owner_ != identity) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!capture_owner_ || *capture_owner_ != identity || output_dir_.empty()) return PTO_RUNTIME_ERR_INVALID_STATE;
     auto config = session_.config_args(reinterpret_cast<uint64_t>(shm_dev_));
+    // Paired backing stays pinned to session stop, even after this run retires.
+    // A callback that throws after submitting the config leaves its producer unconfirmed.
+    const bool previously_submitted = terminal_pending_;
+    terminal_pending_ = true;
     const int rc = launch(config);
-    if (rc == 0) sampler_stop_pending_ = true;
+    if (rc != 0) terminal_pending_ = previously_submitted;
+    else
+        continuous_ =
+            config.reuse_l0_layout == L0_CONFIG_CONTINUOUS_FIRST || config.reuse_l0_layout == L0_CONFIG_CONTINUOUS_NEXT;
     return rc;
 }
 
-int L0CaptureCollector::start_run(const NativeRunIdentity &identity, const std::string &output_prefix) {
-    std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (!capture_owner_ || *capture_owner_ != identity) return PTO_RUNTIME_ERR_INVALID_STATE;
-    int rc = PTO_RUNTIME_ERR_INTERNAL;
-    try {
-        rc = begin_run(std::filesystem::path(output_prefix) / "l0_dfx_capture");
-        if (rc == 0) rc = session_.start_capture_channels();
-        if (rc == 0) return 0;
-    } catch (const std::exception &error) {
-        LOG_WARN("L0 start raised an exception: %s", error.what());
-        rc = PTO_RUNTIME_ERR_INTERNAL;
-    }
-    const int release_rc = release_capture(false);
-    return release_rc != 0 ? release_rc : rc;
-}
-
-int L0CaptureCollector::close_run(
-    const NativeRunIdentity &identity, bool device_execution_complete, const std::function<int()> &synchronize
+int L0CaptureCollector::start_slot(
+    const NativeRunIdentity &identity, const std::string &output_prefix, const L0CaptureChannels &channels
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (!capture_owner_ || *capture_owner_ != identity) return 0;
-    if (!device_execution_complete || device_io_failed() || session_.device_io_failed()) {
-        const int rc =
-            device_io_failed() || session_.device_io_failed() ? PTO_RUNTIME_ERR_INVALID_STATE : synchronize();
-        const int release_rc = release_capture(rc != 0);
-        return rc != 0 ? rc : release_rc;
-    }
-    int rc = session_.stop_producer();
-    if (rc != 0) {
-        release_capture(true);
-        return rc;
-    }
-    bool have_metadata = false;
-    bool terminal_ok = false;
+    if (!capture_owner_ || *capture_owner_ != identity || !channels.active()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    output_dir_ = std::filesystem::path(output_prefix) / "l0_dfx_capture" / "l0_raw" /
+                  ("run_" + std::to_string(identity.run_epoch));
+    aic_frequency_hz_ = channels.aic_frequency_hz();
+    aiv_frequency_hz_ = channels.aiv_frequency_hz();
+    return 0;
+}
+
+int L0CaptureCollector::collect_slot(const NativeRunIdentity &identity, const std::atomic<bool> *abandon) {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    if (!capture_owner_ || *capture_owner_ != identity || !terminal_pending_) return PTO_RUNTIME_ERR_INVALID_STATE;
+    int rc = PTO_RUNTIME_ERR_INTERNAL;
     try {
-        rc = session_.read_terminal_snapshot();
-        if (rc == 0) {
-            terminal_ok = session_.verify_terminal_status() == 0;
-            rc = copy_from_device(shm_host_.get(), shm_dev_, shm_size_);
-            if (rc == 0) {
-                have_metadata = true;
-                sampler_stop_pending_ = false;
-                for (uint32_t core = 0; core < session_.buffers().size(); ++core) {
-                    auto *state = l0_dfx_state(shm_host_.get(), core);
-                    if (state->producer_stopped != 1) sampler_stop_pending_ = true;
-                    if (state->core_type != L0_DFX_CORE_TYPE_AIC && state->core_type != L0_DFX_CORE_TYPE_AIV)
-                        state->core_type = L0_DFX_CORE_TYPE_UNKNOWN;
-                }
-                rc = copy_terminal_ranges();
-            }
-        }
+        if (!abandon || !abandon->load()) rc = collect_retired_buffers(abandon);
     } catch (const std::exception &error) {
-        output_failed_ = true;
         LOG_WARN("L0 collection failed: %s", error.what());
+        rc = PTO_RUNTIME_ERR_INTERNAL;
+    } catch (...) {
+        rc = PTO_RUNTIME_ERR_INTERNAL;
     }
-    if (have_metadata) {
-        // Output finalization uses only the host shadow and streams, including after a failed GM copy.
-        try {
-            if (!finish_output(terminal_ok && rc == 0))
-                LOG_WARN("L0 capture incomplete for run %llu", static_cast<unsigned long long>(identity.run_epoch));
-        } catch (const std::exception &error) {
-            LOG_WARN("L0 output failed: %s", error.what());
-        }
+    if (terminal_pending_ || session_.device_io_failed() || (abandon && abandon->load())) {
+        device_io_failed_.store(true);
+        if (rc == 0) rc = PTO_RUNTIME_ERR_INVALID_STATE;
     }
-    const int release_rc = release_capture(rc != 0);
-    return rc != 0 ? rc : release_rc;
+    end_epoch();
+    return rc;
+}
+
+bool L0CaptureCollector::terminal_observed(const L0BufferState &state) const {
+    return continuous_ ? state.run_retired == 1 : state.producer_stopped == 1;
+}
+
+int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon) {
+    int rc = copy_from_device(shm_host_.get(), shm_dev_, shm_size_);
+    if (rc != 0) return rc;
+    // Each fresh per-core terminal belongs to the current metadata slot.
+    terminal_pending_ = false;
+    for (uint32_t core = 0; core < session_.buffers().size(); ++core) {
+        auto *state = l0_dfx_state(shm_host_.get(), core);
+        if (!terminal_observed(*state)) terminal_pending_ = true;
+        if (state->core_type != L0_DFX_CORE_TYPE_AIC && state->core_type != L0_DFX_CORE_TYPE_AIV)
+            state->core_type = L0_DFX_CORE_TYPE_UNKNOWN;
+    }
+    if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
+    rc = open_output();
+    if (rc != 0) return rc;
+    rc = terminal_pending_ ? PTO_RUNTIME_ERR_INVALID_STATE : session_.read_terminal_snapshot(abandon);
+    if (rc == 0) rc = copy_terminal_ranges(abandon);
+    const bool output_ok = finish_output(rc == 0);
+    if (rc == 0 && !output_ok) return PTO_RUNTIME_ERR_INTERNAL;
+    return rc;
+}
+
+int L0CaptureCollector::withdraw_slot(const NativeRunIdentity &identity, bool session_stopped) {
+    std::lock_guard<std::mutex> lock(capture_mutex_);
+    if (!capture_owner_ || *capture_owner_ != identity) return 0;
+    // A submitted config may have enabled DMA even if the run itself failed.
+    if (terminal_pending_ && !session_stopped) device_io_failed_.store(true);
+    end_epoch();
+    return device_io_failed() ? PTO_RUNTIME_ERR_INVALID_STATE : 0;
+}
+
+void L0CaptureCollector::end_epoch() {
+    outputs_.clear();
+    output_dir_.clear();
+    output_failed_ = false;
+    terminal_pending_ = false;
+    continuous_ = false;
+    capture_owner_.reset();
 }
 
 void L0CaptureCollector::finalize_capture(bool abandon_device_resources) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
-    if (capture_owner_) release_capture(abandon_device_resources);
+    if (session_.active() || shm_dev_ != nullptr) release_capture(abandon_device_resources);
 }
 
 int L0CaptureCollector::release_capture(bool abandon_device_resources) {
-    bool abandon =
-        abandon_device_resources || sampler_stop_pending_ || device_io_failed() || session_.device_io_failed();
+    const bool abandon =
+        abandon_device_resources || terminal_pending_ || device_io_failed() || session_.device_io_failed();
     int rc = session_.reset(abandon);
-    abandon = abandon || session_.channels_unresolved() || rc != 0;
-    outputs_.clear();
-    output_dir_.clear();
-    if (shm_dev_ != nullptr && !abandon) rc = free_(shm_dev_);
+    if (shm_dev_ != nullptr && !abandon && rc == 0) rc = free_(shm_dev_);
+    if (rc != 0 || abandon) device_io_failed_.store(true);
     shm_dev_ = nullptr;
     shm_host_.reset();
-    initialized_ = false;
-    if (rc != 0 || abandon) device_io_failed_.store(true, std::memory_order_release);
     free_ = {};
-    capture_owner_.reset();
-    capture_active_.store(false, std::memory_order_release);
-    if (rc == 0 && sampler_stop_pending_) rc = PTO_RUNTIME_ERR_INVALID_STATE;
-    sampler_stop_pending_ = false;
+    end_epoch();
     return rc;
 }
 
@@ -459,27 +483,17 @@ int L0CaptureCollector::copy_from_device(volatile void *destination, const volat
     return rc;
 }
 
-int L0CaptureCollector::init(Alloc alloc_cb) {
-    if (initialized_ || device_io_failed_) return -1;
+int L0CaptureCollector::reset_shm() {
     const auto num_cores = static_cast<uint32_t>(session_.buffers().size());
-    shm_size_ = l0_dfx_data_size(num_cores);
-    shm_host_.reset(static_cast<uint8_t *>(simpler::platform::aligned_host_alloc(shm_size_)));
-    if (!shm_host_) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
-    shm_dev_ = alloc_cb(shm_size_);
-    if (!shm_dev_) return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     std::memset(shm_host_.get(), 0, shm_size_);
     auto *header = reinterpret_cast<L0DataHeader *>(shm_host_.get());
     header->num_cores = num_cores;
     for (uint32_t core = 0; core < num_cores; ++core)
         l0_dfx_state(shm_host_.get(), core)->physical_core_id = core;
-    if (copy_to_device(shm_dev_, shm_host_.get(), shm_size_) != 0) return -1;
-    initialized_ = true;
-    return 0;
+    return copy_to_device(shm_dev_, shm_host_.get(), shm_size_);
 }
 
-int L0CaptureCollector::begin_run(const std::filesystem::path &output_dir) {
-    if (!initialized_ || !outputs_.empty()) return -1;
-    output_dir_ = output_dir / "l0_raw" / ("run_" + std::to_string(session_.run_epoch()));
+int L0CaptureCollector::open_output() {
     std::error_code ec;
     std::filesystem::create_directories(output_dir_, ec);
     if (ec) return -1;
@@ -498,13 +512,13 @@ int L0CaptureCollector::begin_run(const std::filesystem::path &output_dir) {
     return 0;
 }
 
-int L0CaptureCollector::copy_terminal_ranges() {
+int L0CaptureCollector::copy_terminal_ranges(const std::atomic<bool> *abandon) {
     std::vector<uint8_t> bytes;
     for (uint32_t core = 0; core < outputs_.size(); ++core) {
-        const auto *state = l0_dfx_state(shm_host_.get(), core);
+        auto *state = l0_dfx_state(shm_host_.get(), core);
         L0RingRange range{};
-        if (state->producer_stopped != 1 || state->capture_error != L0_DFX_CAPTURE_OK ||
-            !session_.terminal_range(core, &range)) {
+        if (!session_.terminal_range(core, &range) || !terminal_observed(*state) ||
+            state->capture_error != L0_DFX_CAPTURE_OK) {
             output_failed_ = true;
             LOG_WARN(
                 "L0 data missing for physical core %u: stopped=%u capture_error=%u", core, state->producer_stopped,
@@ -519,14 +533,33 @@ int L0CaptureCollector::copy_terminal_ranges() {
         }
         bytes.resize(range.bytes);
         const auto *ring = session_.buffers()[core];
+        if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
         if (range.first_bytes != 0) {
             const int rc = copy_from_device(bytes.data(), l0_device_offset(ring, range.start), range.first_bytes);
             if (rc != 0) return rc;
         }
         if (range.second_bytes != 0) {
+            if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
             const int rc =
                 copy_from_device(bytes.data() + range.first_bytes, l0_device_offset(ring, 0), range.second_bytes);
             if (rc != 0) return rc;
+        }
+        if (continuous_ && state->core_type != L0_DFX_CORE_TYPE_UNKNOWN) {
+            // This slot cannot be reused until publication. If the producer
+            // revisited the captured bytes, it crossed the guard in the gap.
+            const uint32_t guard = l0_readback_guard_offset(range.start, session_.ring_size().length());
+            uint32_t observed = 0;
+            if (guard != UINT32_MAX && guard >= range.second_bytes &&
+                (guard < range.start || guard - range.start >= range.first_bytes)) {
+                if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
+                const int rc = copy_from_device(&observed, l0_device_offset(ring, guard), sizeof(observed));
+                if (rc != 0) return rc;
+            }
+            if (observed != L0_DFX_READBACK_GUARD) {
+                state->capture_error = L0_DFX_CAPTURE_READBACK_UNVERIFIED;
+                output_failed_ = true;
+                continue;
+            }
         }
         auto &out = outputs_[core];
         if (range.bytes != 0)
@@ -539,35 +572,57 @@ int L0CaptureCollector::copy_terminal_ranges() {
     return 0;
 }
 
-bool L0CaptureCollector::finish_output(bool terminal_status_ok) {
-    if (!initialized_ || outputs_.size() != session_.buffers().size()) return false;
-    bool complete = !output_failed_ && terminal_status_ok;
+bool L0CaptureCollector::finish_output(bool copy_ok) {
+    if (outputs_.size() != session_.buffers().size()) return false;
+    bool complete = !output_failed_ && copy_ok;
     uint64_t raw_bytes = 0;
-    for (size_t core = 0; core < outputs_.size(); ++core) {
-        auto &out = outputs_[core];
+    for (auto &out : outputs_) {
         out.raw.close();
         out.complete = out.complete && out.raw.good();
-        const auto *state = l0_dfx_state(shm_host_.get(), static_cast<uint32_t>(core));
-        if (!out.complete || state->producer_stopped != 1 || state->capture_error != L0_DFX_CAPTURE_OK)
-            complete = false;
+        if (!out.complete) complete = false;
         raw_bytes += out.bytes;
     }
     std::ofstream manifest(output_dir_ / "manifest.json", std::ios::trunc);
-    manifest << "{\n  \"run_epoch\": " << session_.run_epoch()
+    manifest << "{\n  \"run_epoch\": " << session_.run_epoch() << ",\n  \"capture_mode\": \""
+             << (continuous_ ? "continuous" : "stopped") << "\""
+             << ",\n  \"range_semantics\": \"" << (continuous_ ? "best_effort" : "stopped") << "\""
              << ",\n  \"system_counter_frequency_hz\": " << PLATFORM_PROF_SYS_CNT_FREQ
-             << ",\n  \"aic_frequency_hz\": " << session_.aic_frequency_hz()
-             << ",\n  \"aiv_frequency_hz\": " << session_.aiv_frequency_hz() << ",\n  \"cores\": [\n";
+             << ",\n  \"aic_frequency_hz\": " << aic_frequency_hz_ << ",\n  \"aiv_frequency_hz\": " << aiv_frequency_hz_
+             << ",\n  \"cores\": [\n";
     for (size_t core = 0; core < outputs_.size(); ++core) {
         const auto *state = l0_dfx_state(shm_host_.get(), static_cast<uint32_t>(core));
         if (core != 0) manifest << ",\n";
         manifest << "    {\"physical_core_id\": " << core << ", \"raw_bytes\": " << outputs_[core].bytes
                  << ", \"core_type\": " << state->core_type << ", \"producer_stopped\": " << state->producer_stopped
-                 << ", \"capture_error\": " << state->capture_error
-                 << ", \"capture_complete\": " << (outputs_[core].complete ? "true" : "false") << "}";
+                 << ", \"run_retired\": " << state->run_retired << ", \"capture_error\": " << state->capture_error;
+        L0CoreRegSnapshot start;
+        L0CoreEndSnapshot end;
+        if (continuous_ && session_.copied_snapshots(core, start, end)) {
+            manifest << ", \"preflight_status\": " << start.preflight_status
+                     << ", \"terminal_status\": " << end.reserved;
+            if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED ||
+                start.preflight_status == L0_DFX_PREFLIGHT_LIVE_CURSOR_FAILED) {
+                manifest << ", \"initial_wptr\": " << start.initial_wptr
+                         << ", \"initial_samp_wrt\": " << start.initial_samp_wrt
+                         << ", \"initial_samp_wrt_after\": " << start.initial_samp_wrt_after
+                         << ", \"end_wptr\": " << end.wptr << ", \"end_samp_wrt_before\": " << end.samp_wrt_before
+                         << ", \"end_samp_wrt\": " << end.samp_wrt;
+                if (!outputs_[core].complete) {
+                    LOG_WARN(
+                        "L0 run=%llu core=%zu incomplete live window: preflight=%u terminal=%u initial_wptr=%u "
+                        "initial_samp_wrt=%u..%u end_wptr=%u end_samp_wrt=%u..%u",
+                        static_cast<unsigned long long>(session_.run_epoch()), core, start.preflight_status,
+                        end.reserved, start.initial_wptr, start.initial_samp_wrt, start.initial_samp_wrt_after,
+                        end.wptr, end.samp_wrt_before, end.samp_wrt
+                    );
+                }
+            }
+        }
+        manifest << ", \"capture_complete\": " << (outputs_[core].complete ? "true" : "false") << "}";
     }
     manifest << "\n  ],\n  \"capture_complete\": " << (complete && raw_bytes != 0 ? "true" : "false")
              << ",\n  \"raw_transport_complete\": " << (complete ? "true" : "false") << "\n}\n";
-    manifest.flush();
+    manifest.close();
     if (!manifest || !complete) output_failed_ = true;
     return !output_failed_;
 }

@@ -22,6 +22,7 @@
 
 #include "common/l0_profiling.h"
 #include "host/l0_capture_collector.h"
+#include "runtime_status/error_codes.h"
 #include "common/platform/support/profiling_copy_fault.h"
 
 extern "C" int l0_test_hal_open_channels();
@@ -42,8 +43,8 @@ protected:
     void SetUp() override {
         copy_fault::reset();
         ASSERT_EQ(
-            session.arm(
-                0, 1, 1, 42,
+            session.reserve(
+                0, 1, L0RingSize{},
                 [this](size_t bytes) {
                     void *pointer = std::malloc(bytes);
                     allocations.push_back(pointer);
@@ -57,6 +58,7 @@ protected:
             ),
             0
         );
+        ASSERT_EQ(session.reset_epoch(42, 1), 0);
     }
 
     void TearDown() override {
@@ -86,6 +88,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 class L0CollectorLifecycle : public testing::Test {
 protected:
+    L0CaptureChannels channels;
     L0CaptureCollector collector;
     NativeRunIdentity identity{42, 7, 19, 0};
     std::vector<void *> allocations;
@@ -98,12 +101,24 @@ protected:
         std::string pattern = (std::filesystem::temp_directory_path() / "simpler-l0-XXXXXX").string();
         ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
         path = pattern;
+        // The HAL fixture exposes driver device 5.
+        const char *previous = std::getenv("ASCEND_RT_VISIBLE_DEVICES");
+        const std::string saved = previous ? previous : "";
+        const bool restore = previous != nullptr;
+        ASSERT_EQ(setenv("ASCEND_RT_VISIBLE_DEVICES", "5", 1), 0);
+        const int rc = channels.open(0);
+        if (restore) {
+            ASSERT_EQ(setenv("ASCEND_RT_VISIBLE_DEVICES", saved.c_str(), 1), 0);
+        } else {
+            ASSERT_EQ(unsetenv("ASCEND_RT_VISIBLE_DEVICES"), 0);
+        }
+        ASSERT_EQ(rc, 0);
     }
 
-    int prepare_terminal(bool stopped, uint32_t produced, int core_count = 1) {
-        int rc = initialize(identity, core_count);
+    int prepare_terminal(bool stopped, uint32_t produced, int core_count = 1, L0RingSize size = {}) {
+        int rc = initialize(identity, core_count, size);
         if (rc != 0) return rc;
-        rc = collector.begin_run(path);
+        rc = collector.start_slot(identity, path.string(), channels);
         if (rc != 0) return rc;
         return collector.configure_run(identity, [=](L0ConfigArgs &args) {
             const auto *buffers = reinterpret_cast<const uint64_t *>(args.gm_addr_table);
@@ -112,7 +127,7 @@ protected:
             for (int i = 0; i < core_count; ++i) {
                 start[i].requested_base = buffers[i];
                 start[i].observed_base = buffers[i];
-                start[i].observed_len = L0RingSize{}.length();
+                start[i].observed_len = args.buffer_len;
                 start[i].observed_global_en = 1;
                 start[i].initial_wptr = 0;
                 start[i].initial_samp_wrt = 0;
@@ -130,9 +145,9 @@ protected:
         });
     }
 
-    int initialize(const NativeRunIdentity &run, int core_count = 1) {
-        return collector.initialize(
-            run, 0, core_count, 1,
+    int initialize(const NativeRunIdentity &run, int core_count = 1, L0RingSize size = {}) {
+        const int rc = collector.reserve_slot(
+            0, core_count, size,
             [this](size_t bytes) {
                 void *pointer = std::malloc(bytes);
                 if (pointer != nullptr) allocations.push_back(pointer);
@@ -146,9 +161,11 @@ protected:
                 return 0;
             }
         );
+        return rc == 0 ? collector.prepare_slot(run, 1) : rc;
     }
 
     void TearDown() override {
+        channels.close(true);
         collector.finalize_capture(true);
         l0_test_hal_reset();
         if (!path.empty()) std::filesystem::remove_all(path);
@@ -158,86 +175,62 @@ protected:
     }
 };
 
-TEST(L0CaptureSession, ConfiguredRingLengthAndCapacityReachTheSampler) {
+TEST(L0CaptureSizing, MultiGiBSetReachesAllocatorAndUnrepresentableCapacityDoesNot) {
     L0CaptureSession session;
-    const L0RingSize size{2};
-    size_t first_allocation = 0;
-    ASSERT_EQ(
-        session.arm(
-            0, 1, 1, 42,
-            [&](size_t bytes) {
-                if (first_allocation == 0) first_allocation = bytes;
-                return std::malloc(bytes);
-            },
-            [](void *ptr) {
-                std::free(ptr);
-                return 0;
-            },
-            size
-        ),
-        0
+    std::vector<size_t> attempts;
+    auto fail_allocation = [&](size_t bytes) -> void * {
+        attempts.push_back(bytes);
+        return nullptr;
+    };
+    auto free = [](void *) {
+        return 0;
+    };
+    // Each requested set of 36 rings exceeds 4 GiB. No large allocation
+    // takes place in this test; the allocator records only the first request.
+    EXPECT_EQ(session.reserve(0, 36, {128}, fail_allocation, free), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    EXPECT_EQ(session.reserve(0, 36, {4095}, fail_allocation, free), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    EXPECT_EQ(session.reserve(0, 36, {4096}, fail_allocation, free), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(session.reserve(0, 36, {UINT32_MAX}, fail_allocation, free), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(
+        attempts,
+        (std::vector<size_t>{(128u << 20) + L0_DFX_TAIL_HEADROOM_BYTES, (4095u << 20) + L0_DFX_TAIL_HEADROOM_BYTES})
     );
-    const auto config = session.config_args(0);
-    EXPECT_EQ(config.buffer_len, 2u << 20);
-    EXPECT_EQ(config.buffer_capacity, config.buffer_len + L0_DFX_TAIL_HEADROOM_BYTES);
-    EXPECT_EQ(first_allocation, config.buffer_capacity);
+    EXPECT_FALSE(session.device_io_failed());
 }
 
-TEST(L0CaptureSession, RemappedDeviceOwnsClockAndChannels) {
-    L0CaptureSession session;
-    const char *previous = std::getenv("ASCEND_RT_VISIBLE_DEVICES");
-    const std::string saved = previous ? previous : "";
-    const bool had_previous = previous != nullptr;
-    ASSERT_EQ(setenv("ASCEND_RT_VISIBLE_DEVICES", "5", 1), 0);
-    const int rc = session.arm(0, 1, 1, 42, std::malloc, [](void *pointer) {
-        std::free(pointer);
-        return 0;
-    });
-    if (had_previous) {
-        ASSERT_EQ(setenv("ASCEND_RT_VISIBLE_DEVICES", saved.c_str(), 1), 0);
-    } else {
-        ASSERT_EQ(unsetenv("ASCEND_RT_VISIBLE_DEVICES"), 0);
-    }
-    ASSERT_EQ(rc, 0);
-    ASSERT_EQ(l0_test_hal_open_channels(), 0);
-    ASSERT_EQ(session.start_capture_channels(), 0);
-    EXPECT_GT(l0_test_hal_open_channels(), 0);
-    EXPECT_EQ(session.aic_frequency_hz(), 1300000000u);
-    EXPECT_EQ(session.aiv_frequency_hz(), 1400000000u);
-    EXPECT_EQ(session.stop_producer(), 0);
+TEST_F(L0CollectorLifecycle, TerminalRejectsAWriteBeyondTheConfiguredPayloadLength) {
+    L0RingSize small{1};
+    ASSERT_EQ(prepare_terminal(true, small.length() + 1, 1, small), 0);
+    EXPECT_NE(collector.collect_slot(identity), 0);
+    EXPECT_FALSE(collector.device_io_failed());
+    EXPECT_EQ(std::filesystem::file_size(path / "l0_dfx_capture/l0_raw/run_42/core_0.bin"), 0u);
+}
+
+TEST_F(L0CollectorLifecycle, RemappedDeviceOwnsClockAndChannelsAcrossRuns) {
+    const int count = l0_test_hal_open_channels();
+    ASSERT_GT(count, 0);
+    EXPECT_EQ(channels.aic_frequency_hz(), 1300000000u);
+    EXPECT_EQ(channels.aiv_frequency_hz(), 1400000000u);
+    EXPECT_EQ(channels.open(0), 0);
+    EXPECT_EQ(l0_test_hal_open_channels(), count);
+    EXPECT_EQ(channels.close(), 0);
     EXPECT_EQ(l0_test_hal_open_channels(), 0);
 }
 
-TEST_F(L0CollectorLifecycle, RingFreeFailureReachesCloseAndBlocksReuse) {
+TEST_F(L0CollectorLifecycle, RingFreeFailureAtTeardownBlocksReuse) {
     ASSERT_EQ(prepare_terminal(true, 32), 0);
+    ASSERT_EQ(collector.collect_slot(identity), 0);
     failing_free = allocations.front();
-    EXPECT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return 0;
-            }
-        ),
-        -23
-    );
+    collector.finalize_capture(false);
     EXPECT_EQ(allocations.size(), 2u);  // Failed ring and remaining metadata stay owned until reset.
     EXPECT_TRUE(collector.device_io_failed());
-    EXPECT_FALSE(collector.capture_active());
     EXPECT_NE(initialize(identity), 0);
 }
 
-TEST_F(L0CollectorLifecycle, MetadataFreeFailureReachesCloseAndBlocksReuse) {
+TEST_F(L0CollectorLifecycle, MetadataFreeFailureAtTeardownBlocksReuse) {
     ASSERT_EQ(initialize(identity), 0);
     failing_free = allocations.back();
-    EXPECT_EQ(
-        collector.close_run(
-            identity, false,
-            [] {
-                return 0;
-            }
-        ),
-        -23
-    );
+    collector.finalize_capture(false);
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(allocations.size(), 1u);
     EXPECT_NE(initialize(identity), 0);
@@ -246,142 +239,93 @@ TEST_F(L0CollectorLifecycle, MetadataFreeFailureReachesCloseAndBlocksReuse) {
 TEST_F(L0CollectorLifecycle, IdleFinalizationDoesNotCreateDeviceFailure) {
     collector.finalize_capture(true);
     EXPECT_FALSE(collector.device_io_failed());
-    EXPECT_FALSE(collector.capture_active());
-    EXPECT_TRUE(allocations.empty());
-}
-
-TEST_F(L0CollectorLifecycle, SuccessorPreparationCannotReleasePredecessor) {
-    ASSERT_EQ(initialize(identity), 0);
-    auto successor = identity;
-    ++successor.run_epoch;
-    EXPECT_NE(initialize(successor), 0);
-    bool synchronized = false;
-    EXPECT_EQ(
-        collector.close_run(
-            successor, false,
-            [&] {
-                synchronized = true;
-                return 0;
-            }
-        ),
-        0
-    );
-    EXPECT_FALSE(synchronized);
     EXPECT_EQ(frees, 0u);
-    EXPECT_TRUE(collector.capture_active());
-    EXPECT_EQ(
-        collector.close_run(
-            identity, false,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
-    EXPECT_TRUE(allocations.empty());
-    EXPECT_FALSE(collector.capture_active());
 }
 
-TEST_F(L0CollectorLifecycle, CleanupChecksWholeRunIdentityAndWaitsBeforeFreeing) {
+TEST_F(L0CollectorLifecycle, ForeignIdentityCannotReleaseOrReconfigureAnOwnedSlot) {
     ASSERT_EQ(initialize(identity), 0);
     auto foreign = identity;
     ++foreign.generation;
-    EXPECT_EQ(
-        collector.close_run(
-            foreign, false,
-            [] {
-                ADD_FAILURE();
-                return -1;
-            }
-        ),
-        0
-    );
+    EXPECT_NE(initialize(foreign), 0);
+    EXPECT_EQ(collector.withdraw_slot(foreign), 0);
+    EXPECT_NE(collector.collect_slot(foreign), 0);
     EXPECT_NE(
         collector.configure_run(
             foreign,
-            [](const L0ConfigArgs &) {
+            [](L0ConfigArgs &) {
                 ADD_FAILURE();
                 return 0;
             }
         ),
         0
     );
-    bool synchronized = false;
-    EXPECT_EQ(
-        collector.close_run(
-            identity, false,
-            [&] {
-                EXPECT_EQ(frees, 0u);
-                synchronized = true;
-                return 0;
-            }
-        ),
-        0
-    );
-    EXPECT_TRUE(synchronized);
-    EXPECT_TRUE(allocations.empty());
-    const size_t freed = frees;
-    EXPECT_EQ(
-        collector.close_run(
-            identity, false,
-            [] {
-                ADD_FAILURE();
-                return -1;
-            }
-        ),
-        0
-    );
-    EXPECT_EQ(frees, freed);
-}
-
-TEST_F(L0CollectorLifecycle, FailedSynchronizationRetainsDeviceAllocations) {
-    ASSERT_EQ(initialize(identity), 0);
-    EXPECT_NE(
-        collector.close_run(
-            identity, false,
-            [] {
-                return -7;
-            }
-        ),
-        0
-    );
+    EXPECT_NE(initialize(foreign), 0);
+    EXPECT_EQ(collector.withdraw_slot(identity), 0);
+    EXPECT_EQ(initialize(foreign), 0);
     EXPECT_EQ(frees, 0u);
-    EXPECT_TRUE(collector.device_io_failed());
-    EXPECT_FALSE(collector.capture_active());
-    EXPECT_NE(initialize(identity), 0);
 }
 
-TEST_F(L0CollectorLifecycle, OutputFailureDisablesOnlyCaptureAndReleasesResources) {
+TEST_F(L0CollectorLifecycle, SlotReusesGMAndClearsOnlyPerEpochMetadata) {
+    ASSERT_EQ(prepare_terminal(true, 32), 0);
+    const auto backing = allocations;
+    L0ConfigArgs previous{};
+    ASSERT_EQ(
+        collector.configure_run(
+            identity,
+            [&](L0ConfigArgs &args) {
+                previous = args;
+                return 0;
+            }
+        ),
+        0
+    );
+    const int open_channels = l0_test_hal_open_channels();
+    ASSERT_EQ(collector.collect_slot(identity), 0);
+    ++identity.run_epoch;
     ASSERT_EQ(initialize(identity), 0);
-    const auto occupied = path / "occupied";
-    {
-        std::ofstream file(occupied);
-        file << "occupied";
-    }
-    EXPECT_NE(collector.start_run(identity, occupied.string()), 0);
+    EXPECT_EQ(allocations, backing);
+    EXPECT_EQ(l0_test_hal_open_channels(), open_channels);
+    ASSERT_EQ(collector.start_slot(identity, path.string(), channels), 0);
+    ASSERT_EQ(
+        collector.configure_run(
+            identity,
+            [&](L0ConfigArgs &args) {
+                EXPECT_EQ(args.run_epoch, identity.run_epoch);
+                EXPECT_EQ(args.gm_addr_table, previous.gm_addr_table);
+                EXPECT_EQ(args.snapshots, previous.snapshots);
+                EXPECT_EQ(args.end_snapshots, previous.end_snapshots);
+                EXPECT_EQ(args.dfx_shm, previous.dfx_shm);
+                EXPECT_EQ(reinterpret_cast<const L0CoreRegSnapshot *>(args.snapshots)->requested_base, 0u);
+                EXPECT_EQ(reinterpret_cast<const L0CoreEndSnapshot *>(args.end_snapshots)->samp_wrt, 0u);
+                EXPECT_EQ(l0_dfx_state(reinterpret_cast<void *>(args.dfx_shm), 0)->producer_stopped, 0u);
+                return 0;
+            }
+        ),
+        0
+    );
+    EXPECT_NE(collector.collect_slot(identity), 0);  // Stale terminal proof cannot release this slot.
+    EXPECT_TRUE(collector.device_io_failed());
+}
+
+TEST_F(L0CollectorLifecycle, OutputFailureIsReportedAndLeavesStoppedSlotReusable) {
+    ASSERT_EQ(prepare_terminal(true, 32), 0);
+    const auto occupied = path / "l0_dfx_capture";
+    std::ofstream(occupied) << "occupied";
+    EXPECT_NE(collector.collect_slot(identity), 0);
     EXPECT_FALSE(collector.device_io_failed());
-    EXPECT_FALSE(collector.capture_active());
-    EXPECT_TRUE(allocations.empty());
+    const auto backing = allocations;
+    ++identity.run_epoch;
     EXPECT_EQ(initialize(identity), 0);
-    collector.finalize_capture(false);
-    EXPECT_TRUE(allocations.empty());
+    EXPECT_EQ(allocations, backing);
 }
 
 TEST_F(L0CollectorLifecycle, TerminalCopyPreservesIndependentOfflineArtifacts) {
-    const auto dir = path / "l0_raw/run_42";
+    const auto dir = path / "l0_dfx_capture/l0_raw/run_42";
     std::filesystem::create_directories(dir);
     for (const char *suffix : {".events.json", ".csv", ".gm.bin"})
         std::ofstream(dir / (std::string("core_0") + suffix)) << "stale";
     ASSERT_EQ(prepare_terminal(true, 32), 0);
-    ASSERT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return -1;
-            }
-        ),
-        0
-    );
+    ASSERT_EQ(collector.collect_slot(identity), 0);
     EXPECT_EQ(std::filesystem::file_size(dir / "core_0.bin"), 32u);
     EXPECT_TRUE(std::filesystem::exists(dir / "core_0.events.json"));
     EXPECT_TRUE(std::filesystem::exists(dir / "core_0.csv"));
@@ -389,7 +333,7 @@ TEST_F(L0CollectorLifecycle, TerminalCopyPreservesIndependentOfflineArtifacts) {
     std::ifstream file(dir / "manifest.json");
     const std::string manifest(std::istreambuf_iterator<char>{file}, {});
     EXPECT_NE(manifest.find("\"capture_complete\": true"), std::string::npos);
-    EXPECT_TRUE(allocations.empty());
+    EXPECT_EQ(frees, 0u);
 }
 
 TEST_F(L0CollectorLifecycle, TerminalCopyPreservesOrderAcrossRingWrap) {
@@ -412,18 +356,10 @@ TEST_F(L0CollectorLifecycle, TerminalCopyPreservesOrderAcrossRingWrap) {
         ),
         0
     );
-    ASSERT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return -1;
-            }
-        ),
-        0
-    );
-    std::ifstream file(path / "l0_raw/run_42/core_0.bin", std::ios::binary);
+    ASSERT_EQ(collector.collect_slot(identity), 0);
+    std::ifstream file(path / "l0_dfx_capture/l0_raw/run_42/core_0.bin", std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>{file}, {}), expected);
-    EXPECT_TRUE(allocations.empty());
+    EXPECT_EQ(frees, 0u);
 }
 
 TEST_F(L0CollectorLifecycle, RingCopyFailurePublishesPreviouslyCopiedCoresAndStopsDeviceIo) {
@@ -440,22 +376,13 @@ TEST_F(L0CollectorLifecycle, RingCopyFailurePublishesPreviouslyCopiedCoresAndSto
         0
     );
     copy_fault::arm({16, -7});
-    EXPECT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return 0;
-            }
-        ),
-        -7
-    );
+    EXPECT_EQ(collector.collect_slot(identity), -7);
     EXPECT_EQ(copy_fault::counts().from_device_calls, 5);
     EXPECT_EQ(copy_fault::counts().from_device_failures, 1);
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
-    EXPECT_FALSE(collector.capture_active());
 
-    const auto run = path / "l0_raw/run_42";
+    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
     EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), 32u);
     EXPECT_EQ(std::filesystem::file_size(run / "core_1.bin"), 0u);
     EXPECT_EQ(std::filesystem::file_size(run / "core_2.bin"), 0u);
@@ -467,66 +394,35 @@ TEST_F(L0CollectorLifecycle, RingCopyFailurePublishesPreviouslyCopiedCoresAndSto
     EXPECT_NE(manifest.find("\n  \"raw_transport_complete\": false"), std::string::npos);
 }
 
-TEST_F(L0CollectorLifecycle, FailedHalStopReturnsDriverErrorAndQuarantinesBeforeReadback) {
-    // The HAL fixture accepts only driver device 5.
-    const char *previous = std::getenv("ASCEND_RT_VISIBLE_DEVICES");
-    const std::string saved = previous ? previous : "";
-    const bool had_previous = previous != nullptr;
-    ASSERT_EQ(setenv("ASCEND_RT_VISIBLE_DEVICES", "5", 1), 0);
-    const int rc = initialize(identity);
-    if (had_previous) {
-        ASSERT_EQ(setenv("ASCEND_RT_VISIBLE_DEVICES", saved.c_str(), 1), 0);
-    } else {
-        ASSERT_EQ(unsetenv("ASCEND_RT_VISIBLE_DEVICES"), 0);
-    }
-    ASSERT_EQ(rc, 0);
-    ASSERT_EQ(collector.start_run(identity, path.string()), 0);
-    const int channels = l0_test_hal_open_channels();
-    ASSERT_GT(channels, 0);
-    l0_test_hal_fail_stop(-31);
-    EXPECT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return 0;
-            }
-        ),
-        -31
-    );
+TEST_F(L0CollectorLifecycle, CanceledWriterSkipsDeviceCopiesAndQuarantinesSlot) {
+    ASSERT_EQ(prepare_terminal(true, 32), 0);
+    const std::atomic<bool> abandon{true};
+    EXPECT_NE(collector.collect_slot(identity, &abandon), 0);
     EXPECT_EQ(copy_fault::counts().from_device_calls, 0);
-    EXPECT_EQ(l0_test_hal_open_channels(), channels);
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
-    EXPECT_NE(initialize(identity), 0);
+}
+
+TEST_F(L0CollectorLifecycle, FailedHalStopQuarantinesSharedChannels) {
+    const int count = l0_test_hal_open_channels();
+    l0_test_hal_fail_stop(-31);
+    EXPECT_EQ(channels.close(), -31);
+    EXPECT_TRUE(channels.unresolved());
+    EXPECT_EQ(l0_test_hal_open_channels(), count);
+    EXPECT_NE(channels.open(0), 0);
 }
 
 TEST_F(L0CollectorLifecycle, AbortedConfiguredRunNeedsStopProofBeforeFree) {
     ASSERT_EQ(prepare_terminal(false, 32), 0);
-    EXPECT_NE(
-        collector.close_run(
-            identity, false,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
+    EXPECT_NE(collector.withdraw_slot(identity), 0);
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
 }
 
 TEST_F(L0CollectorLifecycle, TrustworthyExactlyFullRingIsCopied) {
     ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length()), 0);
-    ASSERT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
-    const auto run = path / "l0_raw/run_42";
+    ASSERT_EQ(collector.collect_slot(identity), 0);
+    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
     EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), L0RingSize{}.length());
     std::ifstream file(run / "manifest.json");
     const std::string manifest(std::istreambuf_iterator<char>{file}, {});
@@ -547,16 +443,8 @@ TEST_F(L0CollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable) {
         ),
         0
     );
-    ASSERT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
-    const auto run = path / "l0_raw/run_42";
+    ASSERT_NE(collector.collect_slot(identity), 0);
+    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
     EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), 0u);
     EXPECT_EQ(std::filesystem::file_size(run / "core_1.bin"), 32u);
     EXPECT_EQ(std::filesystem::file_size(run / "core_2.bin"), 0u);
@@ -569,19 +457,11 @@ TEST_F(L0CollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable) {
 
 TEST_F(L0CollectorLifecycle, MissingProducerStopMarksTerminalCopyIncomplete) {
     ASSERT_EQ(prepare_terminal(false, 32), 0);
-    EXPECT_NE(
-        collector.close_run(
-            identity, true,
-            [] {
-                return -1;
-            }
-        ),
-        0
-    );
+    EXPECT_NE(collector.collect_slot(identity), 0);
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
     EXPECT_NE(initialize(identity), 0);
-    const auto dir = path / "l0_raw/run_42";
+    const auto dir = path / "l0_dfx_capture/l0_raw/run_42";
     EXPECT_EQ(std::filesystem::file_size(dir / "core_0.bin"), 0u);
     std::ifstream file(dir / "manifest.json");
     const std::string manifest(std::istreambuf_iterator<char>{file}, {});
@@ -590,16 +470,8 @@ TEST_F(L0CollectorLifecycle, MissingProducerStopMarksTerminalCopyIncomplete) {
 
 TEST_F(L0CollectorLifecycle, OverwrittenTerminalRangeCannotClaimCompleteCapture) {
     ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length() + 1), 0);
-    ASSERT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return -1;
-            }
-        ),
-        0
-    );
-    const auto dir = path / "l0_raw/run_42";
+    ASSERT_NE(collector.collect_slot(identity), 0);
+    const auto dir = path / "l0_dfx_capture/l0_raw/run_42";
     EXPECT_EQ(std::filesystem::file_size(dir / "core_0.bin"), 0u);
     std::ifstream file(dir / "manifest.json");
     const std::string manifest(std::istreambuf_iterator<char>{file}, {});
@@ -608,7 +480,7 @@ TEST_F(L0CollectorLifecycle, OverwrittenTerminalRangeCannotClaimCompleteCapture)
 
 TEST_F(L0CollectorLifecycle, OneInvalidCoreKeepsOtherCoresRawData) {
     ASSERT_EQ(initialize(identity, 2), 0);
-    ASSERT_EQ(collector.begin_run(path), 0);
+    ASSERT_EQ(collector.start_slot(identity, path.string(), channels), 0);
     const std::string expected = "0123456789abcdefABCDEFGHIJKLMNOP";
     ASSERT_EQ(
         collector.configure_run(
@@ -634,16 +506,8 @@ TEST_F(L0CollectorLifecycle, OneInvalidCoreKeepsOtherCoresRawData) {
         ),
         0
     );
-    ASSERT_EQ(
-        collector.close_run(
-            identity, true,
-            [] {
-                return 0;
-            }
-        ),
-        0
-    );
-    const auto run = path / "l0_raw/run_42";
+    ASSERT_NE(collector.collect_slot(identity), 0);
+    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
     EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), 0u);
     std::ifstream raw(run / "core_1.bin", std::ios::binary);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>{raw}, {}), expected);
@@ -652,5 +516,5 @@ TEST_F(L0CollectorLifecycle, OneInvalidCoreKeepsOtherCoresRawData) {
     EXPECT_NE(manifest.find("\n  \"capture_complete\": false"), std::string::npos);
     EXPECT_NE(manifest.find("\n  \"raw_transport_complete\": false"), std::string::npos);
     EXPECT_FALSE(collector.device_io_failed());
-    EXPECT_TRUE(allocations.empty());
+    EXPECT_EQ(frees, 0u);
 }

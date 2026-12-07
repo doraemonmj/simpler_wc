@@ -72,6 +72,7 @@ int from_device(void *host_dst, const void *dev_src, size_t size) {
         return g_plan.fail_rc;
     }
     std::memcpy(host_dst, dev_src, size);
+    if (g_plan.after_from_device) g_plan.after_from_device(dev_src, size);
     return 0;
 }
 

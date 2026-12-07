@@ -18,12 +18,17 @@
 #include <functional>
 #include <future>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/l0_profiling.h"
 #include "aicpu/platform_regs.h"
 
 static std::array<std::array<uint64_t, 64>, 2> regs{};
 static uint32_t register_accesses = 0;
+enum class Access { Read, Write };
+using RegisterTrace = std::vector<std::pair<Access, RegId>>;
+static std::array<RegisterTrace, 2> accesses_by_core;
 static bool ignore_global_en_disable = false;
 static bool advance_counter_on_armed_wptr_read = false;
 static bool always_advance_counter_on_armed_wptr_read = false;
@@ -46,6 +51,7 @@ struct L0CaptureFixture {
         dfx(reinterpret_cast<L0DataHeader *>(shared_storage.data())) {
         regs = {};
         register_accesses = 0;
+        accesses_by_core = {};
         ignore_global_en_disable = false;
         advance_counter_on_armed_wptr_read = false;
         always_advance_counter_on_armed_wptr_read = false;
@@ -54,7 +60,7 @@ struct L0CaptureFixture {
         dfx->num_cores = 2;
     }
 
-    void configure(uint32_t ring_len = 64, uint32_t ring_capacity = 0) {
+    L0ConfigArgs config(uint32_t ring_len = 64, uint32_t ring_capacity = 0) {
         L0ConfigArgs args{};
         args.reg_addr_table = reinterpret_cast<uint64_t>(register_addresses.data());
         args.gm_addr_table = reinterpret_cast<uint64_t>(ring_addresses.data());
@@ -65,6 +71,11 @@ struct L0CaptureFixture {
         args.core_count = 2;
         args.buffer_len = ring_len;
         args.buffer_capacity = ring_capacity == 0 ? ring_len : ring_capacity;
+        return args;
+    }
+
+    void configure(uint32_t ring_len = 64, uint32_t ring_capacity = 0) {
+        auto args = config(ring_len, ring_capacity);
         ASSERT_EQ(configure_l0_capture(args), 0);
         set_l0_swimlane_enabled(true, args.run_epoch);
     }
@@ -73,6 +84,7 @@ struct L0CaptureFixture {
 uint64_t read_reg(uint64_t reg_base_addr, RegId reg) {
     if (register_read_hook) register_read_hook(reg);
     ++register_accesses;
+    accesses_by_core.at(reg_base_addr - 1).emplace_back(Access::Read, reg);
     if (reg_base_addr - 1 == static_cast<uint64_t>(unavailable_core)) return UINT64_MAX;
     auto &core = regs[reg_base_addr - 1];
     const uint64_t value = core[static_cast<uint8_t>(reg)];
@@ -87,6 +99,7 @@ uint64_t read_reg(uint64_t reg_base_addr, RegId reg) {
 
 void write_reg(uint64_t reg_base_addr, RegId reg, uint64_t value) {
     ++register_accesses;
+    accesses_by_core.at(reg_base_addr - 1).emplace_back(Access::Write, reg);
     if (reg_base_addr - 1 == static_cast<uint64_t>(unavailable_core)) return;
     if (ignore_global_en_disable && reg == RegId::L0_GLOBAL_EN && value == 0) return;
     regs[reg_base_addr - 1][static_cast<uint8_t>(reg)] = value;
@@ -134,6 +147,271 @@ TEST(L0AicpuLifecycle, TerminalSnapshotMarksUnavailablePhysicalSlotsComplete) {
     EXPECT_EQ(capture.ends[1].reserved, L0_DFX_STATUS_UNAVAILABLE);
     EXPECT_EQ(l0_dfx_state(capture.dfx, 1)->producer_stopped, 1u);
     EXPECT_EQ(l0_dfx_state(capture.dfx, 1)->capture_error, L0_DFX_CAPTURE_OK);
+}
+
+TEST(L0AicpuLifecycle, RetainedSuccessorSkipsKnownUnavailableCoreThroughConfigAndStop) {
+    L0CaptureFixture first;
+    L0CaptureFixture second;
+    unavailable_core = 1;
+    first.configure();
+    simpler_aicpu_l0_snapshot();
+    ASSERT_TRUE(l0_slot_unavailable(first.starts[1]));
+    const auto first_healthy_trace = accesses_by_core[0];
+    accesses_by_core = {};
+
+    second.ring_addresses = {0x30000, 0x40000};
+    auto successor = second.config();
+    successor.reg_addr_table = reinterpret_cast<uint64_t>(first.register_addresses.data());
+    successor.run_epoch++;
+    successor.reuse_l0_layout = 1;
+    ASSERT_EQ(configure_l0_capture(successor), 0);
+    simpler_aicpu_l0_snapshot();
+
+    EXPECT_TRUE(accesses_by_core[1].empty());
+    ASSERT_FALSE(first_healthy_trace.empty());
+    EXPECT_EQ(accesses_by_core[0], first_healthy_trace);
+    EXPECT_EQ(first.ends[0].observed_base, first.ring_addresses[0]);
+    EXPECT_EQ(second.ends[0].observed_base, second.ring_addresses[0]);
+    EXPECT_EQ(second.ends[1].reserved, L0_DFX_STATUS_UNAVAILABLE);
+
+    // A run with L0 off neither consumes the stop proof nor re-probes a core.
+    const auto after_second = register_accesses;
+    set_l0_swimlane_enabled(false, ++successor.run_epoch);
+    simpler_aicpu_l0_snapshot();
+    EXPECT_EQ(register_accesses, after_second);
+    successor.run_epoch++;
+    ASSERT_EQ(configure_l0_capture(successor), 0);
+    simpler_aicpu_l0_snapshot();
+    EXPECT_TRUE(accesses_by_core[1].empty());
+}
+
+// Model sampler DMA separately from register access by the AICPU. Both sets of
+// GM remain owned by the test until the real final-snapshot path has stopped.
+TEST(L0AicpuLifecycle, LiveGmHandoffKeepsGateAndRoutesSamplesWithoutCursorReads) {
+    L0CaptureFixture first;
+    L0CaptureFixture second;
+    constexpr uint32_t len = 128u << 10;
+    alignas(2 * len) static std::array<std::array<uint32_t, len / 4>, 2> payload;
+    payload = {};
+    first.ring_addresses[0] = reinterpret_cast<uint64_t>(payload[0].data());
+    second.ring_addresses[0] = reinterpret_cast<uint64_t>(payload[1].data());
+    unavailable_core = 1;
+    auto &glitch_filter = regs[0][static_cast<unsigned>(RegId::L0_GLITCH_FILTER)];
+    glitch_filter = 2;
+    auto cold = first.config(len);
+    cold.reuse_l0_layout = L0_CONFIG_CONTINUOUS_FIRST;
+    ASSERT_EQ(configure_l0_capture(cold), 0);
+    EXPECT_EQ(glitch_filter, 0u);
+    auto successor = second.config(len);
+    successor.reg_addr_table = first.config(len).reg_addr_table;
+    successor.run_epoch++;
+    successor.reuse_l0_layout = L0_CONFIG_CONTINUOUS_NEXT;
+    auto emit = [&](uint32_t word) {
+        auto &core = regs[0];
+        ASSERT_EQ(core[static_cast<unsigned>(RegId::L0_GLOBAL_EN)], 1u);
+        const uint64_t base =
+            (core[static_cast<unsigned>(RegId::L0_BASE_HI)] << 32) | core[static_cast<unsigned>(RegId::L0_BASE_LO)];
+        ASSERT_TRUE(base == first.ring_addresses[0] || base == second.ring_addresses[0]);
+        auto &wptr = core[static_cast<unsigned>(RegId::L0_WPTR)];
+        payload[base == second.ring_addresses[0]][wptr / 4] = word;
+        wptr = (wptr + 4) % len;
+        core[static_cast<unsigned>(RegId::L0_SAMP_WRT)] += 4;
+    };
+
+    l0_live_capture_task_start(0);
+    l0_live_capture_note_core_type(0, false);
+    emit(0xa1);
+    simpler_aicpu_l0_snapshot();
+    EXPECT_EQ(first.ends[0].reserved, L0_DFX_STATUS_STAGED);
+    EXPECT_EQ(l0_dfx_state(first.dfx, 0)->run_retired, 1u);
+    EXPECT_EQ(first.ends[0].wptr, 4u);
+    emit(0xf0);  // idle sample between the payloads
+    accesses_by_core = {};
+    ASSERT_EQ(configure_l0_capture(successor), 0);
+    const RegisterTrace switch_trace{{Access::Write, RegId::L0_BASE_LO}};
+    EXPECT_EQ(accesses_by_core[0], switch_trace);
+    EXPECT_TRUE(accesses_by_core[1].empty());
+    EXPECT_EQ(l0_dfx_state(first.dfx, 0)->producer_stopped, 0u);
+    emit(0xf1);
+    l0_live_capture_task_start(0);
+    l0_live_capture_note_core_type(0, false);
+    EXPECT_EQ(second.starts[0].initial_wptr, 12u);
+    EXPECT_EQ(payload[1][2], L0_DFX_READBACK_GUARD);
+    emit(0xb2);
+    EXPECT_EQ(payload[0][0], 0xa1u);
+    EXPECT_EQ(payload[0][1], 0xf0u);
+    EXPECT_EQ(payload[0][3], 0u);
+    EXPECT_EQ(payload[1][0], 0u);
+    EXPECT_EQ(payload[1][3], 0xb2u);
+
+    set_l0_swimlane_enabled(true, successor.run_epoch);
+    ASSERT_TRUE(is_l0_swimlane_enabled());
+    simpler_aicpu_l0_snapshot();
+    EXPECT_EQ(second.ends[0].wptr, 16u);
+    const auto span = l0_plan_ring_range(
+        second.starts[0].initial_wptr, second.starts[0].initial_samp_wrt, second.ends[0].samp_wrt, second.ends[0].wptr,
+        len
+    );
+    ASSERT_EQ(span.bytes, 4u);
+    EXPECT_EQ(payload[1][span.start / 4], 0xb2u);
+    EXPECT_EQ(l0_dfx_state(second.dfx, 0)->producer_stopped, 0u);
+    EXPECT_EQ(second.ends[0].reserved, L0_DFX_STATUS_STAGED);
+    EXPECT_EQ(second.ends[1].reserved, L0_DFX_STATUS_UNAVAILABLE);
+    EXPECT_TRUE(accesses_by_core[1].empty());
+    uint32_t ack = 0;
+    L0ConfigArgs stop{};
+    stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+    ASSERT_EQ(configure_l0_capture(stop), 0);
+    EXPECT_EQ(ack, 1u);
+}
+
+TEST(L0AicpuLifecycle, LiveGmHandoffChecksEveryAddressBeforeFirstMmio) {
+    L0CaptureFixture first;
+    L0CaptureFixture second;
+    auto cold = first.config();
+    cold.reuse_l0_layout = L0_CONFIG_CONTINUOUS_FIRST;
+    ASSERT_EQ(configure_l0_capture(cold), 0);
+    auto successor = second.config();
+    successor.reg_addr_table = first.config().reg_addr_table;
+    successor.run_epoch++;
+    successor.reuse_l0_layout = L0_CONFIG_CONTINUOUS_NEXT;
+    EXPECT_NE(configure_l0_capture(successor), 0);
+    simpler_aicpu_l0_snapshot();
+    second.ring_addresses = {0x30000, 0x100040000ull};
+    accesses_by_core = {};
+    EXPECT_NE(configure_l0_capture(successor), 0);
+    EXPECT_TRUE(accesses_by_core[0].empty());
+    EXPECT_TRUE(accesses_by_core[1].empty());
+    // The previous writer can still be copying the second core's old ring.
+    second.ring_addresses[1] = first.ring_addresses[1];
+    ASSERT_NE(configure_l0_capture(successor), 0);
+    EXPECT_TRUE(accesses_by_core[0].empty());
+    EXPECT_TRUE(accesses_by_core[1].empty());
+    // A high-half-only change takes one write, too.
+    second.ring_addresses[1] = first.ring_addresses[1] + (1ull << 32);
+    ASSERT_EQ(configure_l0_capture(successor), 0);
+    const RegisterTrace high_only{{Access::Write, RegId::L0_BASE_HI}};
+    EXPECT_EQ(accesses_by_core[1], high_only);
+    simpler_aicpu_l0_snapshot();
+    uint32_t ack = 0;
+    L0ConfigArgs stop{};
+    stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+    ASSERT_EQ(configure_l0_capture(stop), 0);
+    EXPECT_EQ(ack, 1u);
+}
+
+TEST(L0AicpuLifecycle, ContinuousStartIsOncePerParticipatingCoreAndStopNeedsProof) {
+    L0CaptureFixture capture;
+    constexpr uint32_t len = 128u << 10;
+    std::vector<uint32_t> ring(len / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    auto cold = capture.config(len);
+    cold.reuse_l0_layout = L0_CONFIG_CONTINUOUS_FIRST;
+    ASSERT_EQ(configure_l0_capture(cold), 0);
+    accesses_by_core = {};
+    l0_live_capture_task_start(0);
+    const auto first = accesses_by_core[0];
+    ASSERT_FALSE(first.empty());
+    l0_live_capture_task_start(0);
+    l0_live_capture_task_start(cold.core_count);
+    EXPECT_EQ(accesses_by_core[0], first);
+    l0_live_capture_note_core_type(0, true);
+    simpler_aicpu_l0_snapshot();
+    EXPECT_TRUE(accesses_by_core[1].empty());
+    EXPECT_EQ(capture.ends[1].reserved, L0_DFX_STATUS_STAGED);
+    EXPECT_EQ(l0_dfx_state(capture.dfx, 1)->run_retired, 1u);
+
+    L0ConfigArgs stop{};
+    uint32_t ack = 0;
+    stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+    ignore_global_en_disable = true;
+    EXPECT_NE(configure_l0_capture(stop), 0);
+    EXPECT_EQ(ack, 0u);
+    ignore_global_en_disable = false;
+    EXPECT_EQ(configure_l0_capture(stop), 0);
+    EXPECT_EQ(ack, 1u);
+}
+
+TEST(L0AicpuLifecycle, LivePointerWindowSurvivesContinuouslyAdvancingCounter) {
+    L0CaptureFixture capture;
+    constexpr uint32_t len = 1u << 20;
+    std::vector<uint32_t> ring(len / 4);
+    capture.ring_addresses[0] = reinterpret_cast<uint64_t>(ring.data());
+    auto cold = capture.config(len);
+    cold.reuse_l0_layout = L0_CONFIG_CONTINUOUS_FIRST;
+    ASSERT_EQ(configure_l0_capture(cold), 0);
+    always_advance_counter_on_armed_wptr_read = true;
+    l0_live_capture_task_start(0);
+    l0_live_capture_note_core_type(0, false);
+    regs[0][static_cast<unsigned>(RegId::L0_WPTR)] += 256;
+    regs[0][static_cast<unsigned>(RegId::L0_SAMP_WRT)] += 256;
+    simpler_aicpu_l0_snapshot();
+    const auto &start = capture.starts[0];
+    auto end = capture.ends[0];
+    ASSERT_GT(start.initial_samp_wrt_after, start.initial_samp_wrt);
+    ASSERT_GT(end.samp_wrt, end.samp_wrt_before);
+    EXPECT_EQ(end.reserved, L0_DFX_STATUS_STAGED);
+    auto range = l0_continuous_ring_range(start, end, len, len);
+    EXPECT_TRUE(range.trustworthy());
+    EXPECT_EQ(range.bytes, 264u);
+    end.samp_wrt += len;
+    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
+    uint32_t ack = 0;
+    L0ConfigArgs stop{};
+    stop.reuse_l0_layout = L0_CONFIG_STOP_SESSION;
+    stop.dfx_shm = reinterpret_cast<uint64_t>(&ack);
+    EXPECT_EQ(configure_l0_capture(stop), 0);
+}
+
+TEST(L0AicpuLifecycle, LiveWindowRejectsPointersOutsideTheObservedByteCount) {
+    constexpr uint32_t len = 1u << 20;
+    L0CoreRegSnapshot start{};
+    start.initial_wptr = 128;
+    L0CoreEndSnapshot end{};
+    end.samp_wrt_before = end.samp_wrt = 256;
+    end.wptr = 128;
+    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
+
+    end.samp_wrt = 264;
+    end.wptr = start.initial_wptr + 252;
+    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
+    end.wptr = start.initial_wptr + 268;
+    EXPECT_FALSE(l0_continuous_ring_range(start, end, len, len).trustworthy());
+    end.wptr = start.initial_wptr + 260;
+    EXPECT_TRUE(l0_continuous_ring_range(start, end, len, len).trustworthy());
+
+    // A stable counter can still prove a real wrap that skips a short tail.
+    start.initial_wptr = len - 128;
+    end.wptr = 160;
+    end.samp_wrt = end.samp_wrt_before = 256;
+    const auto wrapped = l0_continuous_ring_range(start, end, len, len);
+    EXPECT_TRUE(wrapped.trustworthy());
+    EXPECT_EQ(wrapped.first_bytes, 96u);
+    EXPECT_EQ(wrapped.second_bytes, 160u);
+}
+
+TEST(L0AicpuLifecycle, RetainedSuccessorRequiresTerminalStopBeforeAnyRegisterAccess) {
+    L0CaptureFixture first;
+    L0CaptureFixture second;
+    first.configure();
+    auto successor = second.config();
+    successor.reg_addr_table = reinterpret_cast<uint64_t>(first.register_addresses.data());
+    successor.run_epoch++;
+    successor.reuse_l0_layout = 1;
+    const auto before_stop = register_accesses;
+    EXPECT_NE(configure_l0_capture(successor), 0);
+    EXPECT_EQ(register_accesses, before_stop);
+    EXPECT_TRUE(is_l0_swimlane_enabled());
+
+    ignore_global_en_disable = true;
+    simpler_aicpu_l0_snapshot();
+    ASSERT_EQ(l0_dfx_state(first.dfx, 0)->producer_stopped, 0u);
+    const auto after_failed_stop = register_accesses;
+    EXPECT_NE(configure_l0_capture(successor), 0);
+    EXPECT_EQ(register_accesses, after_failed_stop);
 }
 
 TEST(L0AicpuLifecycle, TerminalSnapshotPreservesAnExactlyFullRingAndRejectsOverwrite) {
@@ -354,6 +632,7 @@ TEST(L0RingRange, DetectsOverwriteAndSplitsWrappedCopy) {
     EXPECT_EQ(early_overwrite.first_bytes, 30u);
     EXPECT_EQ(early_overwrite.second_bytes, 920u);
 
+    EXPECT_TRUE(l0_plan_ring_range(128, 0, 256, 128, 1u << 20).pointer_mismatch);
     EXPECT_TRUE(l0_plan_ring_range(128, 0, 256, 300, 1024).pointer_mismatch);
     EXPECT_TRUE(l0_plan_ring_range(0, 0, 2500, 452, 1024).pointer_mismatch);
     EXPECT_TRUE(l0_plan_ring_range(0, UINT32_MAX - 3, 4, 8, 1024).counter_wrapped);

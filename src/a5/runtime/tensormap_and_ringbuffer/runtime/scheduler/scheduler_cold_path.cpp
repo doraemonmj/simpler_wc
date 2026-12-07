@@ -961,6 +961,12 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
         }
     }
 
+    // Only reported workers can run tasks. Latch their L0 cursors before publishing payloads or opening windows.
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t r = 0; r < n_ready; ++r)
+            l0_live_capture_task_start(ready[r].pcid);
+    }
+
     // Phase 2: publish every task pointer, then ONE barrier. The core reads task
     // only after its window opens (Phase 3); a single barrier orders all task
     // stores before any window STR. Writing task now (after the report) also
@@ -1067,6 +1073,12 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
             core_serviced[i] = true;
             remaining--;
         }
+    }
+
+    // Only reported workers can run tasks. Latch their L0 cursors before publishing payloads or opening windows.
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t r = 0; r < n_ready; ++r)
+            l0_live_capture_task_start(ready[r].pcid);
     }
 
     // Phase 2: publish every task pointer, then ONE barrier. The core reads task

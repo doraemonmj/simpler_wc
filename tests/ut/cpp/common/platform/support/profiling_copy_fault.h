@@ -18,6 +18,8 @@
  * A test selects a transfer direction and size to fail. Everything else copies
  * for real between the separate host shadow and device allocation.
  */
+#include <functional>
+
 namespace copy_fault {
 
 struct Plan {
@@ -26,6 +28,7 @@ struct Plan {
     int fail_rc{-1};
     // Transfer size, in bytes, whose host-to-device copy must fail. 0 disables.
     size_t fail_to_device_size{0};
+    std::function<void(const void *, size_t)> after_from_device{};
 };
 
 struct Counts {

@@ -113,23 +113,26 @@ def trace_report(output, count, *, overhead):
     timing = output / "timing"
     has_deps = any(graph.glob("rank*/**/deps.json"))
     has_records = any(timing.glob("rank*/**/chip_swimlane_records.json"))
-    if not (has_deps or has_records):
-        raise ValueError(f"No dependency graph or chip swimlane captures under {output}")
+    has_l0 = any(timing.glob("rank*/**/l0_raw/run_*/manifest.json"))
+    if not (has_deps or has_records or has_l0):
+        raise ValueError(f"No dependency graph, chip swimlane or L0 captures under {output}")
     if overhead and not (has_deps and has_records):
         raise ValueError("Swimlane overhead needs both dependency and chip timing captures")
 
-    sys.path.insert(0, str(REPO / ".claude/skills/dsv41-scheduler-benchmark/scripts"))
-    from dspark_benchmark import worker_span_us  # noqa: PLC0415
+    if has_deps and has_records:
+        sys.path.insert(0, str(REPO / ".claude/skills/dsv41-scheduler-benchmark/scripts"))
+        from dspark_benchmark import worker_span_us  # noqa: PLC0415
 
-    config = json.loads(KERNEL_CONFIG.read_text())
-    names = output / "kernel_names.json"
-    write_json(
-        names,
-        {
-            "callable_id_to_name": {kernel["func_id"]: Path(kernel["source"]).stem for kernel in config["incores"]},
-            "orchestrator_name": Path(config["orchestration"]["source"]).stem,
-        },
-    )
+    if has_deps or has_records:
+        config = json.loads(KERNEL_CONFIG.read_text())
+        names = output / "kernel_names.json"
+        write_json(
+            names,
+            {
+                "callable_id_to_name": {kernel["func_id"]: Path(kernel["source"]).stem for kernel in config["incores"]},
+                "orchestrator_name": Path(config["orchestration"]["source"]).stem,
+            },
+        )
     result = {}
     for rank in range(count):
         deps = _capture_file(graph, rank, "deps.json") if has_deps else None
@@ -137,6 +140,14 @@ def trace_report(output, count, *, overhead):
         directory = output / f"rank{rank}"
         directory.mkdir(exist_ok=True)
         rank_report = {}
+        if has_l0:
+            manifest = _capture_file(timing, rank, "l0_raw/run_*/manifest.json")
+            capture = json.loads(manifest.read_text())
+            rank_report["l0"] = {
+                "manifest": str(manifest.relative_to(output)),
+                "capture_complete": capture["capture_complete"],
+                "peak_core_bytes": max(core["raw_bytes"] for core in capture["cores"]),
+            }
         if deps is not None:
             dependency_report = directory / "deps_viewer.txt"
             subprocess.run(
@@ -188,13 +199,13 @@ def trace_report(output, count, *, overhead):
     return result
 
 
-def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accuracy):
+def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accuracy, l0_ring_size_mib=0):
     if rounds < 1:
         raise ValueError("--rounds must be positive")
     if diagnostics.scope_stats:
         raise ValueError("--enable-scope-stats is only available for tensormap_and_ringbuffer")
     capture_graph = diagnostics.dep_gen or diagnostics.swimlane_overhead
-    capture_device = diagnostics.chip_swimlane or diagnostics.dump_args or diagnostics.pmu
+    capture_device = diagnostics.chip_swimlane or diagnostics.dump_args or diagnostics.pmu or diagnostics.l0_swimlane
     capture_dir = Path(mkdtemp(prefix="trace-", dir=output)) if capture_graph or capture_device else None
 
     fixture = Fixture(worker, CASE_DIR)
@@ -209,6 +220,8 @@ def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accurac
                 trace_level=diagnostics.chip_swimlane,
                 dump_args=diagnostics.dump_args,
                 pmu=diagnostics.pmu,
+                l0_swimlane=diagnostics.l0_swimlane,
+                l0_ring_size_mib=l0_ring_size_mib,
             )
         )
 
@@ -244,7 +257,7 @@ def main():
             write_json(output / "timing.json", report)
             return
         if "trace" not in capture:
-            parser.error("report requires multi-round timing, a dependency graph or a chip swimlane")
+            parser.error("report requires multi-round timing, a dependency graph, a chip swimlane or an L0 capture")
         trace_dir = output / capture["trace"]
         report = trace_report(trace_dir, len(capture["devices"]), overhead=capture["swimlane_overhead"])
         write_json(trace_dir / "trace.json", report)

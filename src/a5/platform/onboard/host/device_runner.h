@@ -59,7 +59,7 @@
 #include "aicpu_loader/host/load_aicpu_op.h"
 #include "runtime.h"
 #include "aicpu_topology_probe.h"
-#include "host/l0_capture_collector.h"
+#include "host/l0_retained_runs.h"
 
 // KernelArgsHelper is defined in
 // src/common/platform/onboard/host/device_runner_helpers.h (included above).
@@ -115,7 +115,9 @@ public:
     std::optional<int> progress_execution_proofs(ActiveExecution &active) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
-    bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
+    bool can_accept_run() const override {
+        return !device_unusable_.load(std::memory_order_acquire) && !l0_runs_.poisoned();
+    }
 
     /**
      * Whether a run may be ordered behind another on this runner right now.
@@ -127,12 +129,7 @@ public:
      * the boundary events such an edge would name are exactly the resources a
      * poisoned runner has quarantined rather than proved retired.
      */
-    bool ready_to_join_launch() const override {
-        // The L0 register table has one GM destination per card, so a successor
-        // may not reconfigure it while this run's L0 capture is still producing.
-        // Runs that do not arm L0 keep the ordinary joined-launch path.
-        return can_accept_run() && !l0_capture_active_.load(std::memory_order_acquire);
-    }
+    bool ready_to_join_launch() const override { return can_accept_run(); }
 
     // `set_chip_swimlane_enabled`, `set_dump_args_enabled`,
     // `set_pmu_enabled`, `set_scope_stats_enabled`, `set_output_prefix`,
@@ -222,9 +219,17 @@ private:
     int prepare_kernel_arch_context(rtStream_t control_stream) override;
     int release_arch_context_resources(bool abandon_device_resources) override;
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override;
+    int validate_l0_ring_size(uint32_t requested_mib) const override {
+        return l0_runs_.validate_ring_size(requested_mib);
+    }
     int start_l0_capture(PreparedExecution &prepared);
+    bool l0_can_admit_joined_run() const override { return l0_runs_.can_admit(); }
+    bool withdraw_l0_run(uint64_t epoch) noexcept override;
+    bool flush_l0_runs(int timeout_ms, std::string *error) override { return l0_runs_.flush(timeout_ms, error); }
+    int launch_l0_payload(rtStream_t stream, const L0ConfigArgs &config);
     int launch_l0_config(PreparedExecution &prepared, LaunchProgressSink &sink);
-    void cleanup_l0_capture(PreparedExecution &prepared, bool device_execution_complete = false) noexcept;
+    int stop_l0_session();
+    int close_l0_run(PreparedExecution &prepared, bool device_execution_complete) noexcept;
     int teardown_collectors_after_run(PreparedExecution &prepared, bool device_execution_complete);
 
     int finalize_impl() override;
@@ -247,9 +252,7 @@ private:
     // dep_gen collector — captures orchestrator submit_task inputs for
     // offline replay. a5-specific (the base keeps dep_gen as a virtual hook).
     DepGenCollector dep_gen_collector_;
-    std::unique_ptr<L0CaptureCollector> l0_capture_collector_;
-    // The launch gate reads this without accessing the optional collector.
-    std::atomic<bool> l0_capture_active_{false};
+    L0RetainedRuns l0_runs_;
 
     // `query_max_block_dim`, `validate_block_dim`, `ensure_aicpu_runtime_registered`,
     // `configure_aicore_op_timeout`, and `validate_active_callable` are inherited

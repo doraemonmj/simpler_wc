@@ -29,7 +29,7 @@
 struct L0LiveCapture {
     const uint64_t *regs{nullptr};
     const uint64_t *buffers{nullptr};
-    const L0CoreRegSnapshot *initial{nullptr};
+    L0CoreRegSnapshot *initial{nullptr};
     L0CoreEndSnapshot *end_snapshots{nullptr};
     L0DataHeader *dfx{nullptr};
     uint64_t run_epoch{0};
@@ -40,6 +40,24 @@ struct L0LiveCapture {
 static L0LiveCapture g_l0_live;
 // Configuration publishes the capture; cancellation or the terminal snapshot consumes it.
 static std::atomic<bool> g_l0_live_enabled{false};
+// The previous slot may already belong to the host writer when the successor
+// starts. Keep only its stop proof and unavailable-core map in resident storage.
+static std::atomic<bool> g_l0_reuse_ready{false};
+static std::array<bool, PLATFORM_MAX_CORES> g_l0_unavailable{};
+
+// Run metadata belongs to an output slot and may be reused by the host.
+// Only this compact layout survives slot publication and L0-disabled runs.
+struct ContinuousL0Session {
+    const uint64_t *regs{nullptr};
+    uint32_t count{0};
+    uint32_t len{0};
+    uint32_t capacity{0};
+    uint64_t epoch{0};
+    bool verified{false};
+    std::array<uint64_t, PLATFORM_MAX_CORES> bases{};  // zero for unavailable or unverified
+};
+static ContinuousL0Session g_continuous;
+static std::atomic<bool> g_continuous_retired{false};
 
 static bool sample_l0_cursor(uint64_t reg, uint32_t *wptr, uint32_t *samp_wrt) {
     for (int attempt = 0; attempt < 4; ++attempt) {
@@ -69,8 +87,99 @@ void l0_live_capture_note_core_type(uint32_t physical_core_id, bool is_aic) {
     l0_dfx_state(live.dfx, physical_core_id)->core_type = is_aic ? L0_DFX_CORE_TYPE_AIC : L0_DFX_CORE_TYPE_AIV;
 }
 
-int configure_l0_capture(const L0ConfigArgs &config) {
+static int redirect_live_l0_capture(const L0ConfigArgs &next) {
+    auto &session = g_continuous;
+    if (!g_continuous_retired.load(std::memory_order_acquire) || !session.verified || next.run_epoch <= session.epoch ||
+        next.reg_addr_table != reinterpret_cast<uint64_t>(session.regs) || next.core_count != session.count ||
+        next.buffer_len != session.len || next.buffer_capacity != session.capacity)
+        return -1;
+    const auto *buffers = reinterpret_cast<const uint64_t *>(next.gm_addr_table);
+    auto *initial = reinterpret_cast<L0CoreRegSnapshot *>(next.snapshots);
+    auto *ends = reinterpret_cast<L0CoreEndSnapshot *>(next.end_snapshots);
+    auto *dfx = reinterpret_cast<L0DataHeader *>(next.dfx_shm);
+
+    // Validate every pair before the first store. A single 32-bit change can
+    // address only owned GM even if the sampler writes during the switch.
+    for (uint32_t core = 0; core < session.count; ++core) {
+        const uint64_t old_base = session.bases[core];
+        if (old_base == 0) continue;
+        const uint64_t new_base = buffers[core];
+        const uint64_t changed = old_base ^ new_base;
+        if (new_base == 0 || std::max(old_base, new_base) - std::min(old_base, new_base) < session.capacity ||
+            ((changed >> 32) != 0 && static_cast<uint32_t>(changed) != 0))
+            return -1;
+    }
+    g_continuous_retired.store(false, std::memory_order_relaxed);
+    for (uint32_t core = 0; core < session.count; ++core) {
+        auto &start = initial[core];
+        start = {};
+        auto *state = l0_dfx_state(dfx, core);
+        state->run_retired = 0;
+        state->producer_stopped = 0;
+        state->core_type = L0_DFX_CORE_TYPE_UNKNOWN;
+        state->capture_error = L0_DFX_CAPTURE_OK;
+        const uint64_t old_base = session.bases[core];
+        const uint64_t base = buffers[core];
+        if (old_base == 0) {
+            start.preflight_status = L0_DFX_PREFLIGHT_KNOWN_UNAVAILABLE;
+            continue;
+        }
+        if ((base >> 32) != (old_base >> 32)) write_reg(session.regs[core], RegId::L0_BASE_HI, base >> 32);
+        else write_reg(session.regs[core], RegId::L0_BASE_LO, static_cast<uint32_t>(base));
+        session.bases[core] = base;
+        start.requested_base = base;
+        start.preflight_status = L0_DFX_PREFLIGHT_LIVE_HANDOFF;
+    }
+    wmb();
+    session.epoch = next.run_epoch;
+    g_l0_live = {session.regs,        buffers, initial, ends, dfx, next.run_epoch, next.core_count, next.buffer_len,
+                 next.buffer_capacity};
+    g_l0_live_enabled.store(true, std::memory_order_release);
+    return 0;
+}
+
+void l0_live_capture_task_start(uint32_t core) {
+    if (!is_l0_swimlane_enabled() || g_continuous.regs == nullptr || core >= g_continuous.count ||
+        g_continuous.bases[core] == 0)
+        return;
+    auto &start = g_l0_live.initial[core];
+    if (start.preflight_status != L0_DFX_PREFLIGHT_LIVE_HANDOFF) return;
+    const uint64_t reg = g_continuous.regs[core];
+    start.initial_samp_wrt = static_cast<uint32_t>(read_reg(reg, RegId::L0_SAMP_WRT));
+    start.initial_wptr = static_cast<uint32_t>(read_reg(reg, RegId::L0_WPTR));
+    const uint32_t guard = l0_readback_guard_offset(start.initial_wptr, g_continuous.len);
+    if (guard == UINT32_MAX || start.initial_wptr > g_continuous.capacity) {
+        start.preflight_status = L0_DFX_PREFLIGHT_LIVE_CURSOR_FAILED;
+        return;
+    }
+    // A5 GM is coherent. Publish the guard before the first kernel can run.
+    *reinterpret_cast<volatile uint32_t *>(g_continuous.bases[core] + guard) = L0_DFX_READBACK_GUARD;
+    wmb();
+    start.initial_samp_wrt_after = static_cast<uint32_t>(read_reg(reg, RegId::L0_SAMP_WRT));
+    start.preflight_status = L0_DFX_PREFLIGHT_LIVE_MEASURED;
+}
+
+static int stop_continuous_session(uint64_t ack_addr) {
+    if (ack_addr == 0 || g_continuous.regs == nullptr) return -1;
+    bool stopped = g_continuous.verified;
+    for (uint32_t core = 0; core < g_continuous.count; ++core) {
+        if (g_continuous.bases[core] == 0) continue;
+        const uint64_t reg = g_continuous.regs[core];
+        write_reg(reg, RegId::L0_GLOBAL_EN, 0);
+        if ((read_reg(reg, RegId::L0_GLOBAL_EN) & 1u) != 0) stopped = false;
+    }
+    wmb();
+    if (!stopped) return -1;
     g_l0_live_enabled.store(false, std::memory_order_release);
+    g_continuous_retired.store(false, std::memory_order_release);
+    g_continuous.regs = nullptr;
+    *reinterpret_cast<volatile uint32_t *>(ack_addr) = 1;
+    wmb();
+    return 0;
+}
+
+int configure_l0_capture(const L0ConfigArgs &config) {
+    if (config.reuse_l0_layout == L0_CONFIG_STOP_SESSION) return stop_continuous_session(config.dfx_shm);
     if (config.reg_addr_table == 0 || config.gm_addr_table == 0 || config.snapshots == 0 || config.end_snapshots == 0 ||
         config.core_count == 0 || config.core_count > PLATFORM_MAX_CORES || config.buffer_len == 0 ||
         config.dfx_shm == 0 || config.buffer_capacity < config.buffer_len) {
@@ -81,7 +190,14 @@ int configure_l0_capture(const L0ConfigArgs &config) {
         return -1;
     }
 
+    if (config.reuse_l0_layout == L0_CONFIG_CONTINUOUS_NEXT) return redirect_live_l0_capture(config);
+    if (g_continuous.regs != nullptr || config.reuse_l0_layout > L0_CONFIG_CONTINUOUS_FIRST) return -1;
+    const bool continuous = config.reuse_l0_layout == L0_CONFIG_CONTINUOUS_FIRST;
     const auto *regs = reinterpret_cast<const uint64_t *>(config.reg_addr_table);
+    const bool reuse = config.reuse_l0_layout == 1;
+    const bool previous_stopped = g_l0_reuse_ready.exchange(false, std::memory_order_acq_rel);
+    if (reuse && (!previous_stopped || g_l0_live.regs != regs || g_l0_live.core_count != config.core_count)) return -1;
+    g_l0_live_enabled.store(false, std::memory_order_release);
     const auto *buffers = reinterpret_cast<const uint64_t *>(config.gm_addr_table);
     auto *snapshots = reinterpret_cast<L0CoreRegSnapshot *>(config.snapshots);
     // Record inherited WPTR before configuring every addressable physical
@@ -91,6 +207,10 @@ int configure_l0_capture(const L0ConfigArgs &config) {
     bool invalid_address = false;
     for (uint32_t i = 0; i < config.core_count; ++i) {
         auto &snapshot = snapshots[i];
+        if (reuse && g_l0_unavailable[i]) {
+            snapshot.preflight_status = L0_DFX_PREFLIGHT_KNOWN_UNAVAILABLE;
+            continue;
+        }
         if (regs[i] == 0 || buffers[i] == 0) {
             snapshot.preflight_status = L0_DFX_PREFLIGHT_MISSING_ADDRESS;
             invalid_address = true;
@@ -103,15 +223,16 @@ int configure_l0_capture(const L0ConfigArgs &config) {
     }
     if (invalid_address) {
         wmb();
-        return 0;
+        return continuous ? -1 : 0;
     }
     for (uint32_t i = 0; i < config.core_count; ++i) {
+        if (snapshots[i].preflight_status == L0_DFX_PREFLIGHT_KNOWN_UNAVAILABLE) continue;
         const uint64_t reg = regs[i];
         const uint64_t buffer = buffers[i];
         write_reg(reg, RegId::L0_BASE_LO, static_cast<uint32_t>(buffer));
         write_reg(reg, RegId::L0_BASE_HI, static_cast<uint32_t>(buffer >> 32));
         write_reg(reg, RegId::L0_BUF_LEN, config.buffer_len);
-        write_reg(reg, RegId::L0_GLITCH_FILTER, 2);
+        write_reg(reg, RegId::L0_GLITCH_FILTER, 0);
         write_reg(reg, RegId::L0_GLOBAL_EN, 1);
 
         L0CoreRegSnapshot &snapshot = snapshots[i];
@@ -124,12 +245,35 @@ int configure_l0_capture(const L0ConfigArgs &config) {
             snapshot.preflight_status = L0_DFX_PREFLIGHT_UNSTABLE_CURSOR;
         }
     }
+    if (continuous) {
+        g_continuous.regs = regs;
+        g_continuous.count = config.core_count;
+        g_continuous.len = config.buffer_len;
+        g_continuous.capacity = config.buffer_capacity;
+        g_continuous.epoch = config.run_epoch;
+        g_continuous.verified = true;
+        g_continuous_retired.store(false, std::memory_order_relaxed);
+        for (uint32_t core = 0; core < config.core_count; ++core) {
+            auto &start = snapshots[core];
+            g_continuous.bases[core] = 0;
+            if (l0_slot_unavailable(start)) continue;
+            if (start.observed_base != buffers[core] || start.observed_len != config.buffer_len ||
+                (start.observed_global_en & 1u) == 0) {
+                g_continuous.verified = false;
+                start.preflight_status = L0_DFX_PREFLIGHT_LIVE_CURSOR_FAILED;
+                continue;
+            }
+            g_continuous.bases[core] = buffers[core];
+            start.preflight_status = L0_DFX_PREFLIGHT_LIVE_HANDOFF;
+        }
+    }
     for (uint32_t core = 0; core < config.core_count; ++core) {
         auto *state = l0_dfx_state(dfx, core);
         state->capture_error = snapshots[core].preflight_status == L0_DFX_PREFLIGHT_UNSTABLE_CURSOR ?
                                    L0_DFX_CAPTURE_RANGE_ERROR :
                                    L0_DFX_CAPTURE_OK;
         state->producer_stopped = 0;
+        state->run_retired = 0;
         state->core_type = L0_DFX_CORE_TYPE_UNKNOWN;
     }
     g_l0_live = L0LiveCapture{
@@ -154,6 +298,37 @@ extern "C" void simpler_aicpu_l0_snapshot() {
     const auto *regs = live.regs;
     auto *out = live.end_snapshots;
 
+    if (g_continuous.regs != nullptr) {
+        // The scheduler calls this after all participating workers retire. No
+        // hardware gate changes here; output credits protect D2H from slot reuse.
+        for (uint32_t core = 0; core < live.core_count; ++core) {
+            auto *state = l0_dfx_state(live.dfx, core);
+            auto &start = live.initial[core];
+            auto &end = out[core];
+            end = {};
+            end.reserved = L0_DFX_STATUS_UNTRUSTWORTHY;
+            if (l0_slot_unavailable(start)) end.reserved = L0_DFX_STATUS_UNAVAILABLE;
+            else if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_HANDOFF &&
+                     state->core_type == L0_DFX_CORE_TYPE_UNKNOWN) {
+                // This physical slot did not participate in the invocation.
+                start.initial_wptr = start.initial_samp_wrt = 0;
+                end.reserved = L0_DFX_STATUS_STAGED;
+            } else if (start.preflight_status == L0_DFX_PREFLIGHT_LIVE_MEASURED) {
+                end.samp_wrt_before = static_cast<uint32_t>(read_reg(regs[core], RegId::L0_SAMP_WRT));
+                end.wptr = static_cast<uint32_t>(read_reg(regs[core], RegId::L0_WPTR));
+                end.samp_wrt = static_cast<uint32_t>(read_reg(regs[core], RegId::L0_SAMP_WRT));
+                const auto range = l0_continuous_ring_range(start, end, live.ring_len, live.ring_capacity);
+                if (range.trustworthy()) end.reserved = L0_DFX_STATUS_STAGED;
+            }
+            state->capture_error =
+                end.reserved == L0_DFX_STATUS_UNTRUSTWORTHY ? L0_DFX_CAPTURE_RANGE_ERROR : L0_DFX_CAPTURE_OK;
+            state->run_retired = 1;
+        }
+        wmb();
+        g_continuous_retired.store(true, std::memory_order_release);
+        return;
+    }
+
     std::array<bool, PLATFORM_MAX_CORES> producer_stopped{};
     for (uint32_t core = 0; core < live.core_count; ++core) {
         if (l0_slot_unavailable(live.initial[core])) continue;
@@ -174,12 +349,15 @@ extern "C" void simpler_aicpu_l0_snapshot() {
     auto *dfx = live.dfx;
     const auto *initial = live.initial;
     const auto *buffers = live.buffers;
+    bool all_stopped = true;
     for (uint32_t core = 0; core < live.core_count; ++core) {
         const auto &start = initial[core];
         auto &end = out[core];
         auto *state = l0_dfx_state(dfx, core);
-        state->producer_stopped = producer_stopped[core] || l0_slot_unavailable(start);
-        if (l0_slot_unavailable(start)) {
+        g_l0_unavailable[core] = l0_slot_unavailable(start);
+        state->producer_stopped = producer_stopped[core] || g_l0_unavailable[core];
+        if (!state->producer_stopped) all_stopped = false;
+        if (g_l0_unavailable[core]) {
             end.reserved = L0_DFX_STATUS_UNAVAILABLE;
             continue;
         }
@@ -211,4 +389,5 @@ extern "C" void simpler_aicpu_l0_snapshot() {
         end.reserved = L0_DFX_STATUS_STAGED;
     }
     wmb();
+    g_l0_reuse_ready.store(all_stopped, std::memory_order_release);
 }

@@ -348,7 +348,7 @@ public:
             retire_run_fence(prepared);
             prepared.resources_owned = false;
         }
-        return DrainOutcome{rc, 0, prepared.physical_complete};
+        return DrainOutcome{rc, drain_result.diagnostics_rc, prepared.physical_complete};
     }
 
 private:
@@ -3025,6 +3025,34 @@ TEST_F(NativeAdmissionTest, EscapingDrainExceptionStopsAdmissionAndPreservesReso
             },
             ::testing::ExitedWithCode(0), ""
         );
+    }
+}
+
+TEST_F(NativeAdmissionTest, L0SetupFailureIsDeliveredAfterBusinessOutputAndPreservesGraphErrors) {
+    FencedCompletionRunner runner;
+    runner.use_inout_argument();
+    int epoch = 10;
+    for (const int graph_rc : {0, -100}) {
+        Attempt active(runner, 0, epoch++);
+        runner.published_error = graph_rc;
+        runner.drain_result = DrainOutcome::device_complete(SIMPLER_RUNTIME_ERR_L0_INITIALIZATION);
+        ASSERT_EQ(active.prepare(), 0);
+        auto upload = std::find_if(control().uploads.rbegin(), control().uploads.rend(), [&](const auto &item) {
+            return item.second == active.bytes.data();
+        });
+        ASSERT_NE(upload, control().uploads.rend());
+        void *output_backing = upload->first;
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+        std::memset(output_backing, 0x42, active.bytes.size());
+        ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        control().stream_sync_rc = graph_rc;
+        ASSERT_EQ(simpler_wait_run(&runner, active.storage), graph_rc);
+        EXPECT_EQ(
+            simpler_finalize_run(&runner, active.storage), graph_rc ? graph_rc : SIMPLER_RUNTIME_ERR_L0_INITIALIZATION
+        );
+        if (graph_rc == 0) EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x42));
+        EXPECT_TRUE(active.empty());
+        if (graph_rc == 0) EXPECT_TRUE(runner.accepts_new_run());
     }
 }
 

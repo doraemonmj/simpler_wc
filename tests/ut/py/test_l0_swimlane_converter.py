@@ -447,6 +447,22 @@ def test_manifest_change_during_raw_export_uses_its_decode_inputs(raw_capture, d
         assert json.loads(cached.read_text())["core_frequency_hz"] == 800_000_000
 
 
+@pytest.mark.parametrize("retired", [0, 1])
+def test_continuous_capture_requires_run_retirement(raw_capture, decoder_library, monkeypatch, retired):
+    path = raw_capture / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest.update(capture_mode="continuous", range_semantics="best_effort")
+    manifest["cores"][0].update(producer_stopped=0, run_retired=retired)
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(
+        sys, "argv", ["l0_swimlane_converter", str(raw_capture), "--decoder-library", str(decoder_library)]
+    )
+    main()
+    metadata = json.loads((raw_capture / "l0_swimlane_trace.json").read_text())["metadata"]
+    assert metadata["incomplete_capture_cores"] == ([] if retired else [0])
+    assert metadata["range_semantics"] == "best_effort"
+
+
 @pytest.mark.parametrize("failure", [{"capture_complete": False}, {"capture_error": 2}, {"producer_stopped": 0}])
 def test_cli_keeps_good_core_when_another_core_lost_its_capture(
     raw_capture, decoder_library, monkeypatch, capsys, failure

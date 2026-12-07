@@ -33,9 +33,31 @@ bool diagnostic_registers = false;
 uint64_t diagnostic_cond = 0;
 uint64_t diagnostic_dmb = 0;
 int diagnostic_reads = 0;
+bool l0_enabled = false;
+std::array<const Handshake *, kCores> reports_by_physical_id{};
+std::array<int, kCores> start_cursors{};
 int snapshots = 0;
 std::array<int, kCores> snapshot_types{};
 }  // namespace
+
+extern "C" bool is_l0_swimlane_enabled() { return l0_enabled; }
+void l0_live_capture_task_start(uint32_t physical_id) {
+    ASSERT_LT(physical_id, reports_by_physical_id.size());
+    const auto *worker = reports_by_physical_id[physical_id];
+    ASSERT_NE(worker, nullptr);
+    EXPECT_EQ(worker->task, 0u);
+    ++start_cursors[physical_id];
+}
+
+uint32_t platform_get_physical_cores_count() { return kCores; }
+void platform_init_aicore_regs(uint64_t reg_addr) {
+    ASSERT_GE(reg_addr, 1u);
+    ASSERT_LE(reg_addr, kCores);
+    const auto physical_id = reg_addr - 1;
+    EXPECT_EQ(start_cursors[physical_id], l0_enabled ? 1 : 0);
+    EXPECT_NE(reports_by_physical_id[physical_id]->task, 0u);
+}
+volatile uint32_t *get_reg_ptr(uint64_t reg_addr, RegId) { return reinterpret_cast<volatile uint32_t *>(reg_addr); }
 
 extern "C" void simpler_aicpu_l0_snapshot() { ++snapshots; }
 void l0_live_capture_note_core_type(uint32_t physical_id, bool is_aic) {
@@ -126,6 +148,9 @@ protected:
         silent_core = false;
         diagnostic_registers = false;
         diagnostic_reads = 0;
+        l0_enabled = false;
+        reports_by_physical_id.fill(nullptr);
+        start_cursors.fill(0);
         snapshots = 0;
         snapshot_types.fill(-1);
         for (auto &count : retirements)
@@ -139,6 +164,42 @@ protected:
             EXPECT_EQ(retirements[i].load(), 1) << "core " << i;
     }
 };
+
+class SchedulerHandshakeCursors : public SchedulerRetirement,
+                                  public testing::WithParamInterface<bool> {};
+
+TEST_P(SchedulerHandshakeCursors, OnlyAcceptedPhysicalWorkersSampleBeforePayloadPublication) {
+    constexpr uint64_t epoch = 17;
+    set_platform_run_result(0, epoch);
+    std::array<uint64_t, kCores> regs{};
+    auto *workers = runtime->get_workers();
+    for (int i = 0; i < kCores; ++i) {
+        const auto physical_id = kCores - 1 - i;
+        regs[physical_id] = physical_id + 1;
+        workers[i].physical_core_id = physical_id;
+        workers[i].aicore_done = i + 1;
+        workers[i].report_epoch = epoch;
+        workers[i].task = 0;
+        reports_by_physical_id[physical_id] = &workers[i];
+    }
+    // An out-of-range report has no usable physical identity. Its window must remain closed.
+    workers[0].physical_core_id = kCores;
+    l0_enabled = true;
+    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, reinterpret_cast<uint64_t>(regs.data())), 0);
+    for (int owner = 0; owner < 2; ++owner) {
+        if (GetParam()) {
+            context->handshake_owned_clusters(runtime.get(), owner, 2);
+        } else {
+            context->handshake_partition(runtime.get(), owner, 2);
+        }
+    }
+    EXPECT_TRUE(context->handshake_failed());
+    EXPECT_EQ(workers[0].task, 0u);
+    for (int physical_id = 0; physical_id < kCores; ++physical_id)
+        EXPECT_EQ(start_cursors[physical_id], physical_id == kCores - 1 ? 0 : 1);
+}
+
+INSTANTIATE_TEST_SUITE_P(ContiguousAndOwnedClusters, SchedulerHandshakeCursors, testing::Bool());
 
 TEST_F(SchedulerRetirement, StallSnapshotPreservesDualSlotRegisterIdentity) {
     struct Observation {

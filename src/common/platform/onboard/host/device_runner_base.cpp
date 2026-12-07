@@ -5635,12 +5635,8 @@ bool DeviceRunnerBase::can_join_diagnostic_run(const PreparedExecution &succ, co
 bool DeviceRunnerBase::classify_joined_diagnostic_run(
     const PreparedExecution &succ, const PreparedExecution &pred, const char **declined_by
 ) const {
-    if (succ.config.enable_l0_swimlane || pred.config.enable_l0_swimlane) {
-        *declined_by = "L0 capture requires an exclusive launch";
-        return false;
-    }
     // Configuration first, as one verdict: execution mode, agreeing settings
-    // across all five device owners, and two distinct pipeline slots. Deciding
+    // across all enabled device owners, and two distinct pipeline slots. Deciding
     // it there keeps the resource reads below off a pair its settings have
     // already disqualified -- each capacity read takes its collector's lock,
     // and this runs once per launch attempt.
@@ -5692,6 +5688,10 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
     // bank *left*, on the other hand, waits: this is a decline for this round
     // only, re-asked next round, and the banks come back as the runs ahead of
     // it report.
+    if (dfx.l0_swimlane_enabled() && !l0_can_admit_joined_run()) {
+        *declined_by = "L0 capture has no available retained buffer";
+        return false;
+    }
     if (dfx.chip_swimlane_enabled()) {
         if (!chip_swimlane_collector_.can_admit_retained_run()) {
             *declined_by = "chip swimlane has no retained admission free";
@@ -5963,7 +5963,7 @@ bool DeviceRunnerBase::withdraw_unlaunched_collectors_for_run(const DfxRunConfig
     // owner that never admitted this run answers yes, and one that quarantined
     // it or is fatal answers no. The caller needs the distinction because only
     // the first is a restoration of what every waiter already saw.
-    bool restored = true;
+    bool restored = !dfx.l0_swimlane_enabled() || withdraw_l0_run(run_epoch);
     if (dfx.pmu_enabled && pmu_collector_.retains_runs() && !pmu_collector_.recorded_window_open(run_epoch)) {
         // Nothing may escape a rollback path, for the reason given below. A
         // throw is not a proof of release, so it settles the way a refusal does.
@@ -6054,6 +6054,7 @@ int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     std::string scope_stats_error;
     std::string dep_gen_error;
     std::string host_graph_error;
+    std::string l0_error;
     bool ok = true;
     // Gated on whether this collector has ever retained, not on whether it
     // retains now: the same reason PMU's arm below is ungated. A failure
@@ -6091,10 +6092,12 @@ int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     if (!host_graph_exporter_.flush_retained_runs(remaining_ms(), &host_graph_error)) {
         ok = false;
     }
+    if (!flush_l0_runs(remaining_ms(), &l0_error)) ok = false;
     if (ok) return 0;
     if (error != nullptr) {
         *error = swimlane_error;
-        for (const std::string &part : {dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error}) {
+        for (const std::string &part :
+             {dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error, l0_error}) {
             if (part.empty()) continue;
             if (!error->empty()) *error += "; ";
             *error += part;
