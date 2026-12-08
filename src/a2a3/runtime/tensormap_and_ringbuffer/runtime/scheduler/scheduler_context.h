@@ -261,7 +261,7 @@ private:
     // Publish fatal state before completion, then elect one thread to broadcast
     // exit to every handshake'd core. Idempotent.
     bool begin_emergency_shutdown();
-    void signal_emergency_shutdown(Runtime *runtime);
+    void signal_emergency_shutdown(Runtime *runtime, int32_t fallback_error);
     // Request the named cores; an unpublished core is retired by its publisher.
     // The second-bit winner alone reads execution state and manages the window.
     int32_t retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);

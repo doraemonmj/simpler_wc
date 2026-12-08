@@ -23,6 +23,7 @@
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "common/native_invocation_evidence.h"
+#include "aicpu/platform_aicpu_affinity.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
 #include "aicpu/args_dump_aicpu.h"
@@ -490,6 +491,13 @@ int32_t SchedulerContext::handle_timeout_exit(
     uint64_t sched_start_ts
 #endif
 ) {
+    // The idle deadline can expire between periodic fatal-error polls.
+    if (header != nullptr && check_idle_fatal_error(thread_idx, header, runtime) == LoopAction::BREAK_LOOP) {
+        return runtime_status_from_error_codes(
+            header->orch_error_code.load(std::memory_order_acquire),
+            header->sched_error_code.load(std::memory_order_acquire)
+        );
+    }
     StallClassification cls = classify_stall_reason();
     LOG_ERROR(
         "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d sub_class=%s "
@@ -518,27 +526,7 @@ int32_t SchedulerContext::handle_timeout_exit(
     if (begin_emergency_shutdown()) {
         log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
         log_shutdown_stall_snapshot(thread_idx, idle_iterations, last_progress_count, "scheduler_timeout");
-#if SIMPLER_DFX
-        // Capture the in-flight kernels' partial output before signalling the
-        // cores to exit, so the dump reflects the live stuck state.
-        if (is_dump_args_enabled()) {
-            dump_running_task_outputs(
-                cores_total_num_,
-                [this](int32_t cid) {
-                    return core_exec_states_[cid].running_slot_state;
-                },
-                [this, thread_idx](const ChipTaskSlotState &slot_state) {
-                    dump_args_for_task<SUBTASK_SLOT_COUNT>(
-                        thread_idx, *slot_state.task, *slot_state.payload, slot_state.active_mask,
-                        ArgsDumpStage::AFTER_COMPLETION, [this](int32_t func_id) {
-                            return get_function_bin_addr(func_id);
-                        }
-                    );
-                }
-            );
-        }
-#endif
-        signal_emergency_shutdown(runtime);
+        signal_emergency_shutdown(runtime, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
     }
 #if SIMPLER_DFX
     uint64_t sched_timeout_ts = get_sys_cnt_aicpu();
@@ -1424,7 +1412,30 @@ bool SchedulerContext::begin_emergency_shutdown() {
     return publish_fatal_shutdown(fatal_shutdown_started_, completed_);
 }
 
-void SchedulerContext::signal_emergency_shutdown(Runtime *runtime) {
+void SchedulerContext::signal_emergency_shutdown(Runtime *runtime, [[maybe_unused]] int32_t fallback_error) {
+#if SIMPLER_DFX
+    // A different scheduler thread can win shutdown after the timeout is latched.
+    // Capture the running outputs on the winner's dump lane before retiring cores.
+    const auto *header = sched_ != nullptr ? sched_->sm_header : nullptr;
+    const int32_t error = header != nullptr ? header->sched_error_code.load(std::memory_order_acquire) : fallback_error;
+    if (error == SIMPLER_ERROR_SCHEDULER_TIMEOUT && is_dump_args_enabled()) {
+        const int32_t thread_idx = platform_aicpu_affinity_thread_idx();
+        dump_running_task_outputs(
+            cores_total_num_,
+            [this](int32_t cid) {
+                return core_exec_states_[cid].running_slot_state;
+            },
+            [this, thread_idx](const ChipTaskSlotState &slot_state) {
+                dump_args_for_task<SUBTASK_SLOT_COUNT>(
+                    thread_idx, *slot_state.task, *slot_state.payload, slot_state.active_mask,
+                    ArgsDumpStage::AFTER_COMPLETION, [this](int32_t func_id) {
+                        return get_function_bin_addr(func_id);
+                    }
+                );
+            }
+        );
+    }
+#endif
     // Sweeps every core rather than one thread's slice: a fatal run must not
     // depend on the owning threads reaching their own shutdown. Per-core
     // claiming keeps whatever they already retired untouched. A core still
@@ -1445,7 +1456,7 @@ void SchedulerContext::emergency_shutdown(Runtime *runtime) {
         } else {
             log_shutdown_stall_snapshot(-1, 0, completed_tasks_.load(std::memory_order_relaxed), "fatal_shutdown");
         }
-        signal_emergency_shutdown(runtime);
+        signal_emergency_shutdown(runtime, SIMPLER_ERROR_NONE);
     }
 }
 
