@@ -1,0 +1,122 @@
+name: Measure single-runner cold compile
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [test/macos-fullcpu-9acbbe13d]
+
+jobs:
+  run:
+    name: macos-compile
+    runs-on: macos-latest
+    timeout-minutes: 7
+    env:
+      CC: /usr/bin/clang
+      CXX: /usr/bin/clang++
+    steps:
+      - name: Checkout target
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: ./.github/actions/setup-python
+        with:
+          python-version: "3.12"
+
+      - name: Set up environment
+        run: |
+          # The universal binary avoids installing Homebrew dependencies on each runner.
+          release=ccache-4.14.4-darwin
+          archive="$RUNNER_TEMP/$release.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/ccache/ccache/releases/download/v4.14.4/$release.tar.gz"
+          echo "de1429cbcd37d761c5b01153aa99f6f7df7b9a6796d0bd6661bea72782954c72  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP" "$release/ccache"
+          echo "$RUNNER_TEMP/$release" >> "$GITHUB_PATH"
+          python -m venv .venv
+          .venv/bin/python -m pip install 'nanobind>=2,<3' ninja
+
+      - name: Compile and link Python bindings and simulators
+        env:
+          CCACHE_COMPILERCHECK: content
+        run: |
+          export CCACHE_DIR="$RUNNER_TEMP/ccache"
+          export SLOTS="$(sysctl -n hw.logicalcpu)"
+          echo "SLOTS=$SLOTS"
+          sysctl hw.memsize hw.physicalcpu
+          cat > "$RUNNER_TEMP/slots.c" <<'EOF'
+          #include <sys/file.h>
+          #include <sys/wait.h>
+          #include <time.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <fcntl.h>
+          #include <unistd.h>
+          #include <spawn.h>
+          #include <errno.h>
+          extern char **environ;
+          static double stamp(void) {
+              struct timespec t;
+              clock_gettime(CLOCK_MONOTONIC,&t);
+              return t.tv_sec + t.tv_nsec*1e-9;
+          }
+          int main(int argc, char **argv) {
+              if (argc < 2) return 2;
+              int n=atoi(getenv("SLOTS")), i=0, fd=-1;
+              char path[1024];
+              double ready=stamp();
+              for (;;) {
+                  snprintf(path,sizeof(path),"%s/slot-%d",getenv("RUNNER_TEMP"),i);
+                  fd=open(path,O_CREAT|O_RDWR|O_CLOEXEC|O_APPEND,0600);
+                  if (fd<0) return 3;
+                  if (flock(fd,LOCK_EX|LOCK_NB)==0) break;
+                  if (errno!=EWOULDBLOCK) return 4;
+                  close(fd);
+                  if (++i==n) {i=0; usleep(25000);}
+              }
+              double start=stamp();
+              int status;
+              pid_t p;
+              int rc=posix_spawnp(&p,argv[1],NULL,NULL,argv+1,environ);
+              if(rc) {errno=rc; perror("launch"); return 5;}
+              while(waitpid(p,&status,0)<0) if(errno!=EINTR) return 6;
+              dprintf(fd,"%.6f %.6f %.6f\n",ready,start,stamp());
+              close(fd);
+              return WIFEXITED(status)?WEXITSTATUS(status):1;
+          }
+          EOF
+          /usr/bin/clang -O2 "$RUNNER_TEMP/slots.c" -o "$RUNNER_TEMP/slots"
+          # The compiler paths are shims for the selected Xcode toolchain.
+          CCACHE_NAMESPACE="$("$CXX" --version | head -1)-$(xcrun --show-sdk-version)"
+          export CCACHE_NAMESPACE
+          ccache --zero-stats
+
+          # Runtime targets add -O3 -g after CXXFLAGS. Append the smoke flags last.
+          export CMAKE_CXX_COMPILER_LAUNCHER='bash;-c;exec "$RUNNER_TEMP/slots" ccache "$@" -O0 -g0;compile'
+          source .venv/bin/activate
+          export CMAKE_GENERATOR=Ninja
+          python - <<'PY'
+          import glob, os, resource, subprocess, sys, time
+          t=time.monotonic()
+          jobs=[subprocess.Popen(['bash','-ec',cmd]) for cmd in [
+           'cmake -S . -B build/macos -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python" && cmake --build build/macos --target _task_interface',
+           'python simpler_setup/build_runtimes.py --platforms a2a3sim a5sim']]
+          codes=[job.wait() for job in jobs]
+          wall=time.monotonic()-t
+          r=resource.getrusage(resource.RUSAGE_CHILDREN)
+          cpu=r.ru_utime+r.ru_stime
+          slots=int(os.environ['SLOTS'])
+          rows=[tuple(map(float,line.split())) for path in glob.glob(os.environ['RUNNER_TEMP']+'/slot-*') for line in open(path)]
+          events=sorted([(s,1) for q,s,e in rows]+[(e,-1) for q,s,e in rows])
+          active=peak=0
+          for _,delta in events:
+              active+=delta
+              peak=max(peak,active)
+          print(f'BENCH wall={wall:.2f}s cpu={cpu:.2f}s capacity_used={cpu/(wall*slots):.2%} processes={len(rows)} max_active={peak} slot_usage={sum(e-s for q,s,e in rows)/(wall*slots):.2%} codes={codes}')
+          sys.exit(int(any(codes) or not rows))
+          PY
+          # The builder can skip unavailable runtimes with a warning.
+          ls build/lib/{a2a3,a5}/sim/{host_build_graph,tensormap_and_ringbuffer}/lib{host_runtime,aicpu_kernel,aicore_kernel}.so
+          ccache --show-stats
