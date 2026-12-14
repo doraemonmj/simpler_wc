@@ -1,0 +1,15 @@
+name: Isolated macOS compile timing
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches: [test/macos-core-cold-a2a3f50f4]
+
+jobs:
+  macos-compile:
+    uses: ./.github/workflows/_macos-compile.yml
+    with:
+      targets: build_runtimes_a5sim
+      runtimes: host_build_graph
