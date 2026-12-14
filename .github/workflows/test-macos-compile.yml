@@ -1,0 +1,34 @@
+name: Test macOS compile on fork
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [test/base-macos-compile-1f7c2a253]
+
+concurrency:
+  group: test-macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-changes:
+    uses: ./.github/workflows/_detect-changes.yml
+    with:
+      base_sha: ${{ github.event.pull_request.base.sha }}
+      head_sha: ${{ github.event.pull_request.head.sha }}
+      ref: ${{ github.event.pull_request.head.sha }}
+
+  macos-compile:
+    needs: detect-changes
+    if: needs.detect-changes.outputs.macos_targets != ''
+    uses: ./.github/workflows/_macos-compile.yml
+    with:
+      targets: ${{ needs.detect-changes.outputs.macos_targets }}
+      runtimes: ${{ needs.detect-changes.outputs.macos_runtimes }}
+
+  check-shared-api:
+    uses: ./.github/workflows/_macos-compile.yml
+    with:
+      targets: _task_interface build_runtimes_a2a3sim
+      runtimes: host_build_graph
