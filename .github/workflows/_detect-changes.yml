@@ -49,6 +49,12 @@ on:
       non_code_only:
         description: "Whether every changed file is non-code."
         value: ${{ jobs.detect.outputs.non_code_only }}
+      macos_targets:
+        description: "Space-separated CMake targets for the macOS compile check."
+        value: ${{ jobs.detect.outputs.macos_targets }}
+      macos_runtimes:
+        description: "Simulator runtimes to compile on macOS."
+        value: ${{ jobs.detect.outputs.macos_runtimes }}
       st_affected:
         description: "Whether scene tests can be affected."
         value: ${{ jobs.detect.outputs.st_affected }}
@@ -86,6 +92,8 @@ jobs:
       a5_changed: ${{ steps.check.outputs.a5_changed }}
       wse_changed: ${{ steps.check.outputs.wse_changed }}
       non_code_only: ${{ steps.check.outputs.non_code_only }}
+      macos_targets: ${{ steps.check.outputs.macos_targets }}
+      macos_runtimes: ${{ steps.check.outputs.macos_runtimes }}
       st_affected: ${{ steps.check.outputs.st_affected }}
       ut_affected: ${{ steps.check.outputs.ut_affected }}
       ut_arches: ${{ steps.check.outputs.ut_arches }}
@@ -167,6 +175,8 @@ jobs:
             echo "a2a3_changed=true" >> "$GITHUB_OUTPUT"
             echo "a5_changed=true" >> "$GITHUB_OUTPUT"
             echo "wse_changed=true" >> "$GITHUB_OUTPUT"
+            echo "macos_targets=_task_interface build_runtimes_a2a3sim build_runtimes_a5sim" >> "$GITHUB_OUTPUT"
+            echo "macos_runtimes=host_build_graph,tensormap_and_ringbuffer" >> "$GITHUB_OUTPUT"
             echo "st_affected=true" >> "$GITHUB_OUTPUT"
             echo "ut_affected=true" >> "$GITHUB_OUTPUT"
             echo "ut_arches=a2a3,a5,wse" >> "$GITHUB_OUTPUT"
@@ -195,6 +205,36 @@ jobs:
           else
             echo "non_code_only=false" >> "$GITHUB_OUTPUT"
           fi
+
+          # Check the extension and native simulator APIs. Daily covers WSE.
+          NATIVE='^(src/(common|a2a3|a5)|python/bindings)/.*(\.(c|cc|cpp|cxx|h|hh|hpp|hxx|inc|inl|cmake|in)|CMakeLists\.txt|build_config\.py)$'
+          BUILD='^(CMakeLists\.txt|cmake/.*|simpler_setup/(build_runtimes|runtime_builder|runtime_compiler|platform_info|toolchain|environment)\.py)$'
+          CI_INPUTS='^\.github/(workflows/(ci|_.*)\.yml|actions/(setup-python|cache-ccache)/action\.yml)$'
+          MACOS=$(grep -E "$NATIVE|$BUILD|$CI_INPUTS" <<< "$CODE" | grep -vE '^src/[^/]+/platform/onboard/' || true)
+          targets=()
+          if grep -qE '^(python/bindings/|src/common/(hierarchical|worker|task_interface|log|platform/include)/|CMakeLists\.txt$)' <<< "$MACOS"; then
+            targets+=(_task_interface)
+          fi
+          # Shared runtime code needs just one consumer. Prefer an architecture
+          # already in the diff, otherwise compile the A5 simulator.
+          for arch in a2a3 a5; do
+            if grep -q "^src/$arch/" <<< "$MACOS"; then
+              targets+=("build_runtimes_${arch}sim")
+            fi
+          done
+          if ! grep -qE '^src/(a2a3|a5)/' <<< "$MACOS" &&
+             grep -qEv '^(python/bindings/|src/common/(hierarchical|worker)/|$)' <<< "$MACOS"; then
+            targets+=(build_runtimes_a5sim)
+          fi
+          runtimes=host_build_graph
+          if grep -q '/tensormap_and_ringbuffer/' <<< "$MACOS"; then
+            runtimes=tensormap_and_ringbuffer
+            if grep -q '/host_build_graph/' <<< "$MACOS"; then
+              runtimes=host_build_graph,tensormap_and_ringbuffer
+            fi
+          fi
+          echo "macos_targets=${targets[*]}" >> "$GITHUB_OUTPUT"
+          echo "macos_runtimes=$runtimes" >> "$GITHUB_OUTPUT"
 
           # Architecture axis: skip a partition only when every changed file is
           # in the sibling partition or non-code.
