@@ -1,10 +1,9 @@
 # CI Change Detection and Job Gating
 
-Every *downstream automatic* PR job in `.github/workflows/ci.yml` is gated by an output of the
-canonical `.github/workflows/_detect-changes.yml` reusable workflow. Two jobs
-are deliberately ungated in the main CI path: `detect-changes` itself, which
-produces the outputs, and `pre-commit`, which every gated job declares in
-`needs:` and which must therefore always run. Those gates decide whether a
+In `.github/workflows/ci.yml`, `detect-changes` and `pre-commit` run on every PR.
+The hosted `macos-compile` job runs once both succeed, regardless of changed paths.
+All other automatic downstream jobs use outputs from the canonical
+`.github/workflows/_detect-changes.yml` reusable workflow. Those gates decide whether a
 change occupies four self-hosted NPU machines for ten minutes or finishes in
 ninety seconds on a GitHub runner. They are cheap to get subtly wrong and the
 symptom is silent — a job that should have skipped merely *passes*, so nobody

@@ -94,6 +94,7 @@ def test_architecture_flags_from_actual_detector(tmp_path, files, arches, catego
     assert tuple(flags[arch + "_changed"] == "true" for arch in ("a2a3", "a5", "wse")) == arches
     assert tuple(flags[category + "_affected"] == "true" for category in ("st", "ut")) == categories
     selected = _selected_jobs(flags)
+    assert "macos-compile" in selected
     a2a3, a5, wse = arches
     st, ut = categories
     assert ("ut" in selected) == ut
@@ -112,6 +113,13 @@ def test_architecture_flags_from_actual_detector(tmp_path, files, arches, catego
                 assert f"Files affecting {arch}:" not in stdout
     if not files:
         assert flags["st_affected"] == flags["ut_affected"] == "true"
+
+
+def test_macos_compile_waits_for_pr_checks():
+    workflow = yaml.load((_ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+    job = workflow["jobs"]["macos-compile"]
+    assert set(job["needs"]) == {"detect-changes", "pre-commit"}
+    assert "if" not in job
 
 
 def test_workflow_consumers_use_declared_outputs():

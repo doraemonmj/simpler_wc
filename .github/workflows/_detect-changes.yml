@@ -191,7 +191,7 @@ jobs:
           CODE=$(echo "$FILES" | grep -vE "$NON_CODE" || true)
           if [ -z "$CODE" ]; then
             echo "non_code_only=true" >> "$GITHUB_OUTPUT"
-            echo "No file here can change what the code does; pre-commit + docs are the whole gate"
+            echo "All changed files are non-code."
           else
             echo "non_code_only=false" >> "$GITHUB_OUTPUT"
           fi
