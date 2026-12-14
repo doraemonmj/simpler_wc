@@ -1,0 +1,9 @@
+name: Verify both Simpler simulators
+on:
+  push:
+    branches: [test/macos-both-9acbbe13d]
+permissions:
+  contents: read
+jobs:
+  macos-compile:
+    uses: ./.github/workflows/_macos-compile.yml

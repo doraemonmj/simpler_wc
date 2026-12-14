@@ -8,10 +8,16 @@ on:
 
 jobs:
   run:
-    name: macos-compile
+    name: macos-compile-${{ matrix.arch }}sim
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [a2a3, a5]
     runs-on: macos-latest
     timeout-minutes: 6
     env:
+      ARCH: ${{ matrix.arch }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
       CC: /usr/bin/clang
       CXX: /usr/bin/clang++
     steps:
@@ -26,7 +32,11 @@ jobs:
           python-version: "3.12"
 
       - name: Cache ccache objects
-        uses: ./.github/actions/cache-ccache
+        uses: actions/cache@v5
+        with:
+          path: .ccache
+          key: macos-compile-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: macos-compile-${{ matrix.arch }}-
 
       - name: Set up environment
         run: |
@@ -53,9 +63,13 @@ jobs:
           export CMAKE_CXX_COMPILER_LAUNCHER='bash;-c;exec ccache "$@" -O0 -g0;compile'
           source .venv/bin/activate
           export CMAKE_GENERATOR=Ninja
-          cmake -S . -B build/macos -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python"
-          cmake --build build/macos --target _task_interface
-          python simpler_setup/build_runtimes.py --platforms a2a3sim a5sim
+          # The Python extension is shared by both architectures.
+          if [[ "$ARCH" == a2a3 ]]; then
+            cmake -S . -B build/macos -DPython_EXECUTABLE="$VIRTUAL_ENV/bin/python"
+            cmake --build build/macos --target _task_interface build_runtimes_a2a3sim
+          else
+            python simpler_setup/build_runtimes.py --platforms a5sim
+          fi
           # The builder can skip unavailable runtimes with a warning.
-          ls build/lib/{a2a3,a5}/sim/{host_build_graph,tensormap_and_ringbuffer}/lib{host_runtime,aicpu_kernel,aicore_kernel}.so
+          ls build/lib/"$ARCH"/sim/{host_build_graph,tensormap_and_ringbuffer}/lib{host_runtime,aicpu_kernel,aicore_kernel}.so
           ccache --show-stats
