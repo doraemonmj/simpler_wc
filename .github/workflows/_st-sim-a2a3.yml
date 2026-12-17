@@ -118,6 +118,11 @@ jobs:
         if: inputs.setup_variant == 'github'
         uses: ./.github/actions/cache-pip
 
+      # Hosted runners can expose RDMA devices that reject UCX queue creation.
+      - name: Use local and TCP transports for single-host MPI
+        if: inputs.setup_variant == 'github' && runner.os == 'Linux'
+        run: echo 'UCX_TLS=self,sm,tcp' >> "$GITHUB_ENV"
+
       - name: Set up environment
         uses: ./.github/actions/setup-venv
         with:
