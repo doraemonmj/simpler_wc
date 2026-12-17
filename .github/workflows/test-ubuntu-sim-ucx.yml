@@ -1,0 +1,30 @@
+name: Ubuntu simulator UCX check
+
+on:
+  pull_request:
+    branches: [test/base-ubuntu-sim-ucx-fcd4b65e4]
+
+permissions:
+  contents: read
+
+jobs:
+  a5:
+    uses: ./.github/workflows/_st-sim-a5.yml
+    with:
+      runs_on: '"ubuntu-latest"'
+      setup_variant: github
+      include_dfx_smokes: true
+      manual_mode: include
+      scheduler_timeout_ms: "60000"
+      session_timeout_seconds: 1800
+      job_timeout_minutes: 60
+
+  a2a3:
+    uses: ./.github/workflows/_st-sim-a2a3.yml
+    with:
+      runs_on: '"ubuntu-latest"'
+      setup_variant: github
+      include_dfx_smokes: true
+      manual_mode: include
+      session_timeout_seconds: 1800
+      job_timeout_minutes: 60
