@@ -1,0 +1,51 @@
+name: Read-only PR snapshot smoke test
+on:
+  push:
+    branches: ['test/pr-command-snapshot-*']
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+jobs:
+  snapshot:
+    if: github.repository == 'doraemonmj/simpler_wc'
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Verify pinned prepare and queued preflight after main advances
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_COMMAND: a3-network1
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, os.path.abspath('.github/scripts'))
+          import ci_control as ci
+          repo = 'hw-native-sys/simpler'
+          pr = ci.pull(repo, 3845)
+          snap = ci.ci_snapshot(repo, pr)
+          assert snap and snap.base != ci.current_base(repo)
+          ci.prepare(repo, {"inputs": {
+              "pr_number": str(pr["number"]), "head_sha": snap.head,
+              "base_sha": snap.base, "merge_sha": snap.merge, "ci_run_id": snap.ci_run_id,
+          }})
+          assert "checkout_sha=" + snap.merge in Path(os.environ["GITHUB_OUTPUT"]).read_text().splitlines()
+          os.environ.update(CI_PR_NUMBER=str(pr["number"]), CI_HEAD_SHA=snap.head,
+                            CI_CHECKOUT_SHA=snap.merge, CI_CHECKED_MAIN=snap.base)
+          ci.preflight(repo, {})
+          print("Passed preflight against advanced main")
+          os.environ["CI_HEAD_SHA"] = "0" * 40
+          try:
+              ci.preflight(repo, {})
+          except ValueError as error:
+              assert "snapshot changed" in str(error)
+              print("Rejected stale PR head")
+          else:
+              raise AssertionError("Accepted stale head")
+          PY
