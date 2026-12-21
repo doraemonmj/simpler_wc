@@ -323,7 +323,10 @@ def test_capture_changes_replace_the_full_onboard_sweep(platform):
     assert f"-m tests.st.common.kernel_capture.run_ci --platform {platform}" in step["run"]
     assert not step.get("continue-on-error")
     report_step = next(step for step in sweep if "feature_coverage_report" in step.get("run", ""))
-    assert report_step["if"] == "always() && inputs.capture_changes == ''"
+    expected = "always() && inputs.capture_changes == ''"
+    if platform == "a5":
+        expected += " && steps.checkout.outcome == 'success'"
+    assert report_step["if"] == expected
 
 
 @pytest.mark.parametrize(

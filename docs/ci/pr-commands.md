@@ -7,7 +7,10 @@ On an open PR targeting this repository's `main`, post one command:
 | `/run a3-network1` or `/run-a3-network1` | Daily's A3 two-machine Network1 suite | `ci/run/a3-network1` |
 
 A5 UT and onboard scene tests run in automatic PR CI on affected changes.
-The A5 comment command is disabled.
+The A5 comment command is disabled. Its UT and onboard workflows share
+the same revision checks as Network1 when called from the command workflow.
+Automatic PR CI uses the merge from its own event. Daily uses the revision
+selected for that run. Neither passes a command PR number to the test jobs.
 
 Surrounding whitespace is accepted. Only maintainers and admins can
 admit hardware work. The optional `recover <request-id>` suffix targets one
@@ -17,22 +20,37 @@ before any dispatch or status write.
 
 ## Execution and feedback
 
-The controller follows PyPTO's `/ci full` protocol:
+Network1 tests the same merge commit as automatic PR CI for the current
+PR revision. A clean advance of `main` leaves that checkout unchanged.
+The result covers the recorded merge. To test a newer base, update the PR
+branch and request Network1 again after automatic CI starts.
 
-1. `ci-command.yml` validates permission, the PR head and GitHub's test merge.
-   It pins the head, base and test merge before queueing. If any of them changes
-   before dispatch, post a new command for the new snapshot. If GitHub keeps returning
-   an older test merge, the rejection identifies its parents and the expected base and head.
-   Update the PR branch with the latest main and post the command again.
+1. `ci-command.yml` checks permission and the open PR. It selects the newest
+   matching `ci.yml` pull request run for the PR number, source repository and
+   head SHA. GitHub's metadata for the first attempt of that run identifies
+   the merge that the change detector passes to the test jobs. The controller
+   verifies the parents and pins the run ID, head, base and merge before queueing.
+   If a newer candidate is missing its merge metadata, the controller waits
+   up to a minute. It skips runs known to belong to other PRs. A pending
+   candidate for this revision prevents reuse of an older automatic CI run.
+   If no snapshot is available, check automatic CI approval and availability
+   before retrying. The command never falls back to testing the head alone.
 2. It writes a pending request marker on the admitted head before dispatching
    the selected workflow from trusted `main`, then binds the returned run ID before
    releasing the queue. A failed pending write prevents dispatch.
    If GitHub rejects the dispatch, the request's check reports failure and links
    to the command logs. If the response is lost, the controller looks up that
    request and leaves its marker available for reconciliation.
-3. The Network1 workflow verifies the dispatch and pinned merge, then calls
-   `_st-network1.yml` with platform `a2a3` on the Daily runner pool. Its result
-   requires the two-machine suite to pass.
+3. The Network1 workflow verifies the dispatch and the original snapshot.
+   When `main` has advanced, the controller checks the PR head against the
+   live tip with Git in a temporary repository. A conflict
+   blocks the request even when the original merge still exists. Resolve
+   conflicts and post a new command. If the check itself fails, retry once
+   the service is available. The check never changes the tested commit.
+   The workflow calls `_st-network1.yml` with platform `a2a3` on the Daily
+   runner pool. Before checking out the test merge, the runner rechecks the
+   PR state, target and head. If `main` moved during queueing, it repeats the
+   Git conflict check against the new tip. The two-machine suite must pass.
 4. `ci-command-status.yml` publishes the selected command’s aggregate check.
    `ci-command-progress.yml` directly mirrors suite progress under
    `ci/run/<command> / <suite>` with job-log links. Skipped and neutral suites report an error with the original conclusion.
@@ -40,23 +58,32 @@ The controller follows PyPTO's `/ci full` protocol:
 
 Progress appears in PR Checks. Command validation/dispatch failures receive a
 comment with the reason and command-log link. There is no separate running
-comment to maintain. Head, base and tested merge are recorded in the source
-run's summary; its title identifies the PR, head, base and request attempt.
+comment to maintain. The hardware run summary links to automatic CI and
+records the head, base and tested merge. Its title includes the PR number,
+head, base, automatic CI run ID and command request ID.
 
-Repeated commands reuse an already running or passing run for the same PR
-head and current base. A successful finalizer can be reused while its check is still pending.
+Repeated commands reuse a running or passing run for the same PR, head and
+automatic CI snapshot. A successful finalizer can be reused while its check
+is still pending. During rollout, a run started without the automatic CI
+run ID can still report its result. A new command cannot verify that older
+run's snapshot and may queue another test for the same head. Let existing
+runs finish before requesting tests again to avoid duplicate work.
+
 A repeated comment with an unbound request looks up the original request ID before requesting hardware.
 If GitHub has not indexed the run, an ordinary comment keeps its request pending.
 If the original command has finished and no run can be found, copy the recovery command
 from the failure message, for example `/run a3-network1 recover 900-1`.
-It applies only to that pending request on the same PR, head and base.
-If an accepted run appears late, only the run with a recorded binding may start hardware.
-If main advances, the next command tests the new merge
-even while an earlier run is in progress. A failed run can be requested again. Native failed-job
-reruns preserve earlier successful dependencies. Re-running comment admission
-is rejected; post a new comment to admit another revision. A full native test
-rerun rechecks the original pinned inputs; it cannot silently move to another
-head. Hardware jobs for the same PR and suite queue across revisions and reruns.
+Recovery uses the original pending request's CI run ID, even if a newer
+run exists. If an accepted run appears late, only a run with a recorded
+binding may start hardware.
+
+A push or force-push to a different head invalidates queued requests for
+the old head. Post a new command for the updated PR. Closed, merged and
+retargeted PRs cannot start tests. Advancing `main` does not cancel a test
+already in progress. A failed run can be requested again. Native failed-job
+reruns preserve earlier successful dependencies. A full native test rerun
+rechecks the original inputs. Re-running comment admission is disabled.
+Hardware jobs for the same PR and suite queue across revisions and reruns.
 Retrying an older run leaves newer tests running.
 
 ## Ownership and recovery
@@ -109,8 +136,31 @@ branch-distance gate are not A5 policy.
 `.github/ci-commands.json` supplies aliases, workflow names, required suites and
 status labels. A new command adds its profile and workflow calls while sharing
 `ci_control.py` and `ci_progress.py`; its admission policy must be explicit.
-Control jobs check out helpers from `github.workflow_sha`, and hardware jobs
-receive read-only credentials and only the validated merge checkout.
+Control jobs and command-triggered hardware jobs load the validation helper
+from `github.workflow_sha`. Each hardware job checks the PR after leaving
+its runner queue, including on failed-job reruns that reuse a successful
+`prepare`. The runner token has read-only access. The test steps use the
+validated merge checkout.
+
+## Runner requirements for command checks
+
+- The check runs with `python3 -I` before virtual environment setup and
+  requires Python 3.8 or newer. Individual test suites can require a newer
+  Python version.
+- Use Git 2.33 or newer with the `ort` merge strategy. Git 2.38 and newer
+  support [merge-tree --write-tree](https://git-scm.com/docs/git-merge-tree/2.38.0).
+  Runners without this option use [merge --no-commit --no-ff](https://git-scm.com/docs/git-merge/2.33.0)
+  with `ort`, a disposable index and a sparse working tree. Hooks and
+  configured filters are disabled. The check never runs PR code.
+- Allow HTTPS access to `api.github.com` and `github.com`. The runner must
+  read PRs and the main ref, fetch both commits by SHA from the base
+  repository and deepen shallow history when needed. Check proxy support
+  for filtered fetches and subsequent blob downloads.
+- Existing HTTP, HTTPS and no-proxy environment variables take priority.
+  Network1 fills missing values from local `NETWORK1_*` or `POD_*` proxy
+  settings in the runner environment or machine file. These defaults apply
+  only to the check and its Git processes. Peer settings are ignored.
+  Configure the A5 runner service with its standard proxy variables.
 
 The workflows and their helpers must exist on `main` before comment
 commands can use this protocol. Local mocked-API tests validate control logic;

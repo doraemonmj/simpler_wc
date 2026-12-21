@@ -941,8 +941,10 @@ Qualification is limited to the actual platform and environment in each receipt.
 ### PR hardware test commands
 
 Maintainers and admins can request the A3 two-machine Network1 suite with
-`/run a3-network1` or `/run-a3-network1`. The controller pins the PR test merge
-and reports the result and job-log link under `ci/run/a3-network1` in PR Checks.
+`/run a3-network1` or `/run-a3-network1`. Network1 tests the merge recorded by
+automatic CI for this PR head. A clean advance of `main` keeps that snapshot
+valid. A merge conflict with current `main` blocks a new request.
+PR Checks shows the result and job-log link under `ci/run/a3-network1`.
 A5 UT and onboard scene tests run through automatic PR CI on affected changes.
 The A5 comment command is disabled.
 
