@@ -12,10 +12,6 @@ jobs:
     runs-on: [self-hosted, Linux, ARM64, a5pod]
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v5
-        with:
-          sparse-checkout: .claude/skills/onboard-arch-precheck
-          persist-credentials: false
       - name: Verify Network1 configuration and run a two-node HCCL collective
         shell: bash
         run: |
@@ -38,7 +34,11 @@ jobs:
             rm -rf -- "$stage"
           }
           trap cleanup EXIT
-          cp .claude/skills/onboard-arch-precheck/check.sh "$stage/"
+          curl -fsSL --connect-timeout 10 --max-time 45 --retry 3 --retry-all-errors \
+            -H 'Accept: application/vnd.github.raw+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/contents/.claude/skills/onboard-arch-precheck/check.sh?ref=$GITHUB_SHA" \
+            -o "$stage/check.sh"
+          echo "e7f843464866e092ff3cadb33aed4919bf4fdb28b6cb73c2291a12e7cdff351c  $stage/check.sh" | sha256sum -c -
           cat > "$stage/rank.py" <<'PY'
           import datetime
           import os
@@ -46,21 +46,30 @@ jobs:
 
           import torch
           import torch.distributed as dist
+          import torch.multiprocessing as mp
           import torch_npu
 
-          rank = int(sys.argv[1])
-          device = int(os.environ["TASK_DEVICE"])
-          torch.npu.set_device(device)
-          dist.init_process_group("hccl", init_method="tcp://" + sys.argv[2],
-                                  rank=rank, world_size=2, timeout=datetime.timedelta(seconds=60))
-          try:
-              value = torch.full((1024,), rank + 1.0, device=f"npu:{device}")
-              dist.all_reduce(value)
-              torch.npu.synchronize()
-              assert torch.all(value.cpu() == 3.0).item()
-              print(f"PASS rank={rank} NPU={device} HCCL all-reduce 1024/1024", flush=True)
-          finally:
-              dist.destroy_process_group()
+
+          def collective(local_index, node, devices, endpoint):
+              rank = node * len(devices) + local_index
+              device = devices[local_index]
+              world = 2 * len(devices)
+              torch.npu.set_device(device)
+              dist.init_process_group("hccl", init_method="tcp://" + endpoint,
+                                      rank=rank, world_size=world, timeout=datetime.timedelta(seconds=60))
+              try:
+                  value = torch.full((1024,), rank + 1.0, device=f"npu:{device}")
+                  dist.all_reduce(value)
+                  torch.npu.synchronize()
+                  assert torch.all(value.cpu() == world * (world + 1) / 2).item()
+                  print(f"PASS rank={rank} NPU={device} HCCL all-reduce 1024/1024", flush=True)
+              finally:
+                  dist.destroy_process_group()
+
+
+          if __name__ == "__main__":
+              devices = [int(n) for n in os.environ["TASK_DEVICE"].split(",")]
+              mp.spawn(collective, args=(int(sys.argv[1]), devices, sys.argv[2]), nprocs=len(devices))
           PY
           cat > "$stage/launch.sh" <<'SH'
           set -eo pipefail
@@ -73,15 +82,16 @@ jobs:
           SH
           rsync -a -e "ssh ${opts[*]}" "$stage/" "$peer:$remote/"
           endpoint="$NETWORK1_LOCAL_IP:$(python3 -c 'import socket; s = socket.socket(); s.bind(("", 0)); print(s.getsockname()[1])')"
-          ssh "${opts[@]}" "$peer" "bash '$remote/launch.sh' 1 '$NETWORK1_REMOTE_CANN_ENV' '${NETWORK1_REMOTE_DEVICES%%,*}' '$endpoint'" > "$stage/peer.log" 2>&1 &
+          ssh "${opts[@]}" "$peer" "bash '$remote/launch.sh' 1 '$NETWORK1_REMOTE_CANN_ENV' '$NETWORK1_REMOTE_DEVICES' '$endpoint'" > "$stage/peer.log" 2>&1 &
           remote_pid=$!
           local_rc=0
-          bash "$stage/launch.sh" 0 "$NETWORK1_CANN_ENV" "${NETWORK1_LOCAL_DEVICES%%,*}" "$endpoint" > "$stage/local.log" 2>&1 || local_rc=$?
+          bash "$stage/launch.sh" 0 "$NETWORK1_CANN_ENV" "$NETWORK1_LOCAL_DEVICES" "$endpoint" > "$stage/local.log" 2>&1 || local_rc=$?
           peer_rc=0
           wait "$remote_pid" || peer_rc=$?
           for side in local peer; do
-            grep -E 'PASS rank=|^task_[0-9_]+$|task_[0-9_]+ \[user=|^onboard-arch-precheck:|^[a-zA-Z]+Error:|^pto-task revision|exit=[0-9]+' "$stage/$side.log" | tail -12 || true
+            grep -E 'PASS rank=|^task_[0-9_]+$|task_[0-9_]+ \[user=|^onboard-arch-precheck:|^\[rank[0-9]+\]: [a-zA-Z]+Error:|^[a-zA-Z]+Error:|^提交被限流|^pto-task revision|exit=[0-9]+' "$stage/$side.log" | tail -12 || true
           done
           test "$local_rc" = 0 && test "$peer_rc" = 0 || exit 1
-          grep -q 'PASS rank=0' "$stage/local.log"
-          grep -q 'PASS rank=1' "$stage/peer.log"
+          for rank in 0 1 2 3; do
+            grep -q "PASS rank=$rank " "$stage/local.log" "$stage/peer.log"
+          done
