@@ -7,27 +7,7 @@ permissions:
   contents: read
 
 jobs:
-  source:
-    if: github.repository == 'doraemonmj/simpler_wc' && github.actor == github.repository_owner
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Prepare the exact source and PTO-ISA pin
-        run: |
-          set -eo pipefail
-          git init build/pto-isa
-          git -C build/pto-isa fetch --depth=1 https://github.com/hw-native-sys/pto-isa.git "$(cat pto_isa.pin)"
-          git -C build/pto-isa checkout --detach FETCH_HEAD
-          tar -czf "$RUNNER_TEMP/checkout.tgz" .
-      - uses: actions/upload-artifact@v4
-        with:
-          name: fork-source
-          path: ${{ runner.temp }}/checkout.tgz
-          retention-days: 1
   st-network1-onboard-a5:
-    needs: source
     if: github.repository == 'doraemonmj/simpler_wc' && github.actor == github.repository_owner
     uses: ./.github/workflows/_st-network1.yml
     with:

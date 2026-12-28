@@ -110,13 +110,13 @@ def harness(progress, monkeypatch, event):
     return run, pr, jobs, writes, checks
 
 
-@pytest.mark.parametrize("progress", ["a3-network1"], indirect=True)
+@pytest.mark.parametrize("progress", ["a3-network1", "a5-network1"], indirect=True)
 @pytest.mark.parametrize("conclusion,state", [("success", "success"), ("skipped", "error"), ("neutral", "error")])
 def test_network1_completion_reports_only_the_requested_suite_on_a_shared_head(
     progress, event, harness, conclusion, state
 ):
     run, _, jobs, writes, checks = harness
-    suite = "st-network1-onboard-a2a3"
+    (suite,) = progress.control.CONFIG["jobs"]
     checks.append({"context": "ci/run/a5 / ut-a5", "id": 200, "state": "pending"})
     run["status"] = "completed"
     jobs[0].update(name=f"{suite} / {suite}", status="completed", conclusion=conclusion)
@@ -124,8 +124,8 @@ def test_network1_completion_reports_only_the_requested_suite_on_a_shared_head(
     progress.monitor(REPO, event)
     (write,) = writes
     assert write[1] == {
-        "context": f"ci/run/a3-network1 / {suite}",
-        "description": f"A3 Network1 CI 50 attempt 1 (workflow 99 #8): {conclusion.capitalize()}",
+        "context": f"{progress.control.STATUS_CONTEXT} / {suite}",
+        "description": f"{progress.control.LABEL} CI 50 attempt 1 (workflow 99 #8): {conclusion.capitalize()}",
         "state": state,
         "target_url": f"https://github.com/{REPO}/actions/runs/50/job/101",
     }

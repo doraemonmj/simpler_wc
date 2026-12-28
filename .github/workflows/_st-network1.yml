@@ -80,28 +80,11 @@ jobs:
 
       - name: Checkout target
         id: checkout
-        uses: actions/download-artifact@v4
+        uses: actions/checkout@v5
         with:
-          name: fork-source
-          path: ${{ runner.temp }}/fork-source
-
-      - name: Verify the source and PTO-ISA revisions from this fork run
-        run: |
-          set -eu
-          for var in NETWORK1_LOCAL_IP NETWORK1_REMOTE_HOST NETWORK1_REMOTE_USER NETWORK1_REMOTE_STAGING_ROOT; do
-            echo "::add-mask::${!var}"
-          done
-          test "$GITHUB_REPOSITORY" = doraemonmj/simpler_wc
-          test "$GITHUB_ACTOR" = "$GITHUB_REPOSITORY_OWNER"
-          test "$GITHUB_WORKSPACE" = "$RUNNER_WORKSPACE/simpler_wc"
-          if [[ -e .git ]]; then
-            mv .git "$RUNNER_TEMP/previous-checkout.git"
-          fi
-          tar -xzf "$RUNNER_TEMP/fork-source/checkout.tgz"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git -C build/pto-isa rev-parse HEAD)" = "$(cat pto_isa.pin)"
-          git diff --quiet HEAD
-          git -C build/pto-isa diff --quiet HEAD
+          repository: ${{ inputs.repository || github.repository }}
+          ref: ${{ inputs.ref || github.sha }}
+          persist-credentials: false
 
       # Each network1 machine carries one .env describing itself and its peer, so
       # this job never has to work out which machine it landed on.
@@ -287,9 +270,15 @@ jobs:
       - name: Checkout diagnostic upload action
         id: diagnostics
         if: always() && steps.checkout.outcome == 'success'
-        run: |
-          mkdir -p .ci-support/.github/actions
-          cp -r .github/actions/upload-diagnostics .ci-support/.github/actions/
+        continue-on-error: true
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ github.repository }}
+          ref: ${{ github.workflow_sha }}
+          path: .ci-support
+          sparse-checkout: .github/actions/upload-diagnostics
+          fetch-depth: 1
+          persist-credentials: false
 
       - name: Upload logs
         if: always() && (inputs.platform == 'a5' || failure() || cancelled()) && steps.diagnostics.outcome == 'success'
