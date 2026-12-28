@@ -120,6 +120,15 @@ runs:
           --exclude .git --exclude .venv --exclude build --exclude output \
           "$GITHUB_WORKSPACE/" "$REMOTE_TARGET:$REMOTE_WORKDIR/"
 
+        # The peer receives the checked-out tree without .git. Keep the revision
+        # and the exact build pins with the logs on each host.
+        git rev-parse HEAD > "$RUN_DIR/revision.txt"
+        sha256sum pto_isa.pin tools/ci/direct-mpi-requirements.txt > "$RUN_DIR/pins.sha256"
+        network1_ssh "cd '$REMOTE_WORKDIR' && sha256sum -c -" < "$RUN_DIR/pins.sha256"
+        network1_ssh "mkdir -p '$REMOTE_WORKDIR/output/network1-ci'"
+        rsync -a -e "$RSYNC_SSH" "$RUN_DIR/revision.txt" "$RUN_DIR/pins.sha256" "$REMOTE_TARGET:$REMOTE_WORKDIR/output/network1-ci/"
+        echo "Network1 tested commit \`$(cat "$RUN_DIR/revision.txt")\`, PTO-ISA \`$(cat pto_isa.pin)\`" >> "$GITHUB_STEP_SUMMARY"
+
         # The script goes to `bash -s` on stdin rather than to the peer's
         # default shell. The setup uses Bash features such as `pipefail`, and
         # nothing pins the peer's login shell to bash. Stdin also keeps the
