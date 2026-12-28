@@ -41,6 +41,7 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: 60
     env:
+      NETWORK1_PLATFORM: ${{ inputs.platform }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
       SIMPLER_STREAM_SYNC_TIMEOUT_MS: "6000"
@@ -89,8 +90,6 @@ jobs:
       # Each network1 machine carries one .env describing itself and its peer, so
       # this job never has to work out which machine it landed on.
       - name: Load network1 machine config
-        env:
-          NETWORK1_PLATFORM: ${{ inputs.platform }}
         run: |
           set -euo pipefail
 

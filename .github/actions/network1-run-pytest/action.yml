@@ -46,6 +46,9 @@ runs:
         [[ -n "\$TASKQUEUE_TASK_ID" && -n "\$TASK_DEVICE" ]]
         [ "\$(date +%s)" -lt $deadline ] || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$remote_marker.tmp")
+        if [[ "${NETWORK1_PLATFORM:-}" == a5 ]]; then
+          exec timeout $remaining .venv/bin/python tools/ci/network1_hydra.py --serve
+        fi
         mv $(quote "$remote_marker.tmp") $(quote "$remote_marker")
         exec sleep $remaining
         TASK
@@ -74,6 +77,9 @@ runs:
 
         remaining=$(( deadline - $(date +%s) ))
         (( remaining > 0 )) || { echo 'no time remains for local pytest' >&2; exit 1; }
+        if [[ "${NETWORK1_PLATFORM:-}" == a5 ]]; then
+          PYTEST_ARGS+=" --environment-receipts --junitxml $(quote "$RUN_DIR/pytest/results.xml")"
+        fi
         local_body=$(cat <<TASK
         set -eo pipefail
         : network1-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-local
@@ -99,7 +105,7 @@ runs:
         (( left > 0 )) || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$RUN_DIR/local-task.env")
         npu-smi info > $(quote "$RUN_DIR/pytest/local-task/before.log") 2>&1 || true
-        timeout --signal=TERM --kill-after=10s "\${left}s" python -m pytest $PYTEST_ARGS --require-direct-mpi --junitxml $(quote "$RUN_DIR/pytest/results.xml") > $(quote "$RUN_DIR/pytest/local-task/work.log") 2>&1
+        timeout --signal=TERM --kill-after=10s "\${left}s" python -m pytest $PYTEST_ARGS --require-direct-mpi > $(quote "$RUN_DIR/pytest/local-task/work.log") 2>&1
         TASK
         )
         printf -v local_command 'bash -lc %q' "$local_body"

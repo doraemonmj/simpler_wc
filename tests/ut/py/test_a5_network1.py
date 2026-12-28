@@ -53,7 +53,7 @@ def test_a5_network1_rejects_incomplete_execution(results, defect):
     if defect == "missing":
         suite.remove(suite[0])
     elif defect == "duplicate":
-        suite[0].set("name", suite[1].get("name"))
+        suite[0].set("name", suite[1].attrib["name"])
     else:
         ET.SubElement(suite[0], defect)
     junit.write(path)

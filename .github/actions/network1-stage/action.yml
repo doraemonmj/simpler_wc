@@ -97,7 +97,7 @@ runs:
 
         {
           echo '#!/usr/bin/env bash'
-          declare -p SSH_OPTS REMOTE_TARGET NETWORK1_LOCAL_IP NETWORK1_REMOTE_HOST REMOTE_WORKDIR
+          declare -p SSH_OPTS REMOTE_TARGET NETWORK1_LOCAL_IP NETWORK1_REMOTE_HOST REMOTE_WORKDIR NETWORK1_PLATFORM
           cat <<'LAUNCHER'
         set -euo pipefail
         # Hydra sends [-x|-X] host "path/to/hydra_pmi_proxy" proxy-args.
@@ -109,6 +109,10 @@ runs:
           "$NETWORK1_LOCAL_IP"|localhost|127.0.0.1)
             exec "${proxy%\"}" "$@" ;;
           "$NETWORK1_REMOTE_HOST")
+            if [[ "$NETWORK1_PLATFORM" == a5 ]]; then
+              printf -v args ' %q' "$@"
+              exec ssh -x "${SSH_OPTS[@]}" "$REMOTE_TARGET" "cd '$REMOTE_WORKDIR' && exec .venv/bin/python tools/ci/network1_hydra.py$args"
+            fi
             exec ssh -x "${SSH_OPTS[@]}" "$REMOTE_TARGET" "'$REMOTE_WORKDIR/.venv/bin/hydra_pmi_proxy'" "$@" ;;
           *) echo "Unexpected Network1 Hydra host: $host" >&2; exit 2 ;;
         esac

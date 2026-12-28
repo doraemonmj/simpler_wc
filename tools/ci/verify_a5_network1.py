@@ -28,13 +28,14 @@ def verify(run_dir: Path) -> None:
             raise ValueError(f"Missing {side} task ID")
 
     results = run_dir / "pytest"
-    junit = ET.parse(results / "results.xml")
+    # The pytest dispatcher records the executed cases in child JUnit files.
     passed = Counter()
-    for test in junit.iter("testcase"):
-        name = test.get("name")
-        if any(test.find(tag) is not None for tag in ("skipped", "failure", "error")):
-            raise ValueError(f"Network1 did not pass: {name}")
-        passed[name] += 1
+    for xml in results.rglob("results.xml"):
+        for test in ET.parse(xml).iter("testcase"):
+            name = test.get("name")
+            if any(test.find(tag) is not None for tag in ("skipped", "failure", "error")):
+                raise ValueError(f"Network1 did not pass: {name}")
+            passed[name] += 1
     expected = Counter(f"{CASE}[{first}-{second}]" for first, second in EXPECTED)
     if passed != expected:
         raise ValueError(f"A5 JUnit mismatch: missing {expected - passed}, unexpected {passed - expected}")
