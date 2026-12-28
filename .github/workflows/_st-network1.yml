@@ -71,7 +71,7 @@ jobs:
         if: inputs.pr_number != ''
         env:
           GH_TOKEN: ${{ github.token }}
-          CI_COMMAND: a3-network1
+          CI_COMMAND: ${{ inputs.platform == 'a5' && 'a5-network1' || 'a3-network1' }}
           CI_PR_NUMBER: ${{ inputs.pr_number }}
           CI_HEAD_SHA: ${{ inputs.head_sha }}
           CI_CHECKOUT_SHA: ${{ inputs.ref }}
@@ -239,7 +239,7 @@ jobs:
         uses: ./.github/actions/network1-run-pytest
         with:
           pytest-args: >-
-            examples tests/st
+            ${{ inputs.platform == 'a5' && 'tests/st/a2a3/host_build_graph/worker_async_fifo/test_mpi_retained_peer.py::test_mpi_same_domain_peer_network1 --manual include' || 'examples tests/st' }}
             --level 4
             --platform ${{ inputs.platform }}
             --device ${{ env.NETWORK1_LOCAL_DEVICES }}
@@ -267,11 +267,11 @@ jobs:
           persist-credentials: false
 
       - name: Upload logs
-        if: (failure() || cancelled()) && steps.diagnostics.outcome == 'success'
+        if: always() && (inputs.platform == 'a5' || failure() || cancelled()) && steps.diagnostics.outcome == 'success'
         continue-on-error: true
         uses: ./.ci-support/.github/actions/upload-diagnostics
         with:
-          name: network1-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          name: network1-ci-${{ inputs.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: output/network1-ci-${{ github.run_id }}-${{ github.run_attempt }}/
           if-no-files-found: warn
           retention-days: 7

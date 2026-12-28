@@ -1,0 +1,15 @@
+name: Fork A5 Network1
+on:
+  push:
+    branches: [ci/a5-network1-formal-20261228]
+
+permissions:
+  contents: read
+
+jobs:
+  st-network1-onboard-a5:
+    if: github.repository == 'doraemonmj/simpler_wc' && github.actor == github.repository_owner
+    uses: ./.github/workflows/_st-network1.yml
+    with:
+      platform: a5
+      runs_on: '["self-hosted","Linux","ARM64","a5pod"]'
