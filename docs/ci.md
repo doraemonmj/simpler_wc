@@ -20,7 +20,8 @@ run when both `a5_changed` and `st_affected` are true. Affected PRs run the
 DFX smokes on A5 simulation. Daily also runs the DFX smokes on A5 hardware.
 A5 simulation, CPU tests and profiling remain automatic under their existing
 change gates. Daily retains its A5 jobs. A2/A3 multi-machine Network1 validation
-runs in Daily and on demand with `/run a3-network1`.
+runs in Daily and on demand with `/run a3-network1`. A5 Network1 runs only
+on request with `/run a5-network1`.
 
 A5 hardware UT builds its test kernels, fixtures and native probes on the host.
 Before requesting devices, it reloads every required callable from disk. A missing or
@@ -52,7 +53,7 @@ The matrix covers automatic PR CI, on-demand PR commands and Daily.
 | Category | CPU (no hardware) | a2a3 runner | a5 runner |
 | -------- | ----------------- | ----------- | --------- |
 | **ut** | `ut` (py + cpp) | `ut-a2a3` (py + cpp) | `ut-a5` (py + SDK cpp) |
-| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily or `/run a3-network1`), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5`, `st-model-onboard-a5` |
+| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily or `/run a3-network1`), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5`, `st-model-onboard-a5`, `st-network1-onboard-a5` (on request) |
 
 ## Single-host NPU timeouts
 
@@ -174,6 +175,9 @@ PullRequest
 Maintainer/admin PR comment /run a3-network1
   └── CI Command → CI A3 Network1 → st-network1-onboard-a2a3 (two machines)
 
+Maintainer/admin PR comment /run a5-network1
+  └── CI Command → CI A5 Network1 → st-network1-onboard-a5 (two machines)
+
       CI Command Status / CI Command Progress (hosted)        — aggregate and suite visibility
 ```
 
@@ -190,6 +194,7 @@ Maintainer/admin PR comment /run a3-network1
 | `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and one URMA GET smoke but excluding the RDMA demo. Daily adds the other active URMA tests and onboard DFX smokes. |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1 --require-direct-mpi` across two hosts |
+| `st-network1-onboard-a5` (`/run a5-network1`) | `a5pod` with a paired A5 host | Nine Direct MPI peer-read combinations on one device per host |
 | `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
 | `st-model-onboard-a2a3` | a2a3 self-hosted | Qwen3-14B golden checks and DeepSeek V4 Flash smokes for both runtimes, selected with `--manual only` and scheduled across four devices, in parallel with `st-onboard-a2a3` in Per-PR |
 
@@ -264,7 +269,7 @@ Network1 records the job start before any checkout on both Daily and PR runs.
 The two steps marked `command` run immediately before `Checkout target` when
 `inputs.pr_number` is nonempty so the runner can recheck the queued PR before
 loading its code. Automatic PR CI and Daily skip both checks.
-The A5 comment command remains disabled.
+The general `/run a5` command remains disabled.
 
 `Set up environment` is the one step that installs the project
 itself, and everything the environment needs (compiler, apt packages) is
@@ -325,7 +330,20 @@ timing, dependency graphs and chip swimlanes for Calendar tuning.
 ### Multi-machine network1 jobs
 
 `st-network1-onboard-a2a3` runs in Daily and on PRs through
-`/run a3-network1`. The runner stages the checkout and reserves the peer's
+`/run a3-network1`. The A5 job runs only through `/run a5-network1` or
+`/run-a5-network1`. It uses the `a5pod` label and reserves the first device
+in each host's configured list.
+
+The A5 job selects [the same-domain peer test](../tests/st/a2a3/host_build_graph/worker_async_fifo/test_mpi_retained_peer.py)
+for both precompilation and execution. The test carries an A5 manual marker,
+so the job includes `--manual include` with this specific node. One L3 manages
+one local and one remote L2. Each of two rounds uses `single`, `explicit` or
+`template`. The job requires all nine ordered pairs exactly once in both
+JUnit and the Direct MPI receipts, three successful rank cleanups per pair
+and confirmed retirement of both reservations. Cross-L3 tests such as
+`global_tload_mixed_l3` have a different topology and remain outside this job.
+
+The runner stages the checkout and reserves the peer's
 devices over SSH. Pytest creates the root Worker on the runner. Each
 two-host case declares the hosts and devices in a `WorkerSpec` tree.
 `Worker.init()` starts the Direct MPI ranks for that tree. The root can be
@@ -378,9 +396,8 @@ fails if any required artifact is missing.
 For each Direct MPI peer-read pair, the job prints a `network1-result.json`
 record after both rounds pass data verification and all three ranks confirm
 cleanup. A skipped resource child cannot produce this record.
-The directory is uploaded only when the job did not pass, and on a best-effort
-basis: artifact-service failures are ignored so they cannot override the
-`network1` test result. Preserve relevant diagnostics in the inline job log as
+The A5 job retains logs on success and failure. A3 uploads logs on failure
+or cancellation. Uploads are best effort and do not change test results. Preserve relevant diagnostics in the inline job log as
 well when investigating a failure.
 
 Both hosts need Linux, `task-submit` and matching MPICH, mpi4py and native MPI builds.
@@ -389,7 +406,11 @@ before building Simpler. Each host independently runs a three-rank
 `mpirun -launcher fork` installation check before requesting devices.
 Only the Worker launches ranks across hosts. Set `NETWORK1_LOCAL_IP` and `NETWORK1_REMOTE_HOST`
 to reachable IPv4 addresses. Hydra uses the same peer SSH settings as staging.
-The peer task atomically publishes its task ID and device allocation. Once
+On A5, SSH forwards the Hydra arguments to a Unix socket in the peer's
+staging tree. The reservation starts the MPICH proxy so all its ranks inherit
+the queue's temporary device permissions. Each SSH invocation waits for the
+proxy's exit status. The peer publishes its task ID and allocation after
+the socket starts listening. Once
 the runner confirms the ID, it submits local pytest. The peer holds its
 allocation until pytest finishes and its MPI ranks shut down.
 The job requires the marked Direct MPI cases to run.
@@ -985,13 +1006,13 @@ Qualification is limited to the actual platform and environment in each receipt.
 
 ### PR hardware test commands
 
-Maintainers and admins can request the A3 two-machine Network1 suite with
-`/run a3-network1` or `/run-a3-network1`. Network1 tests the merge recorded by
+Maintainers and admins can request A3 or A5 two-machine tests with
+`/run a3-network1` or `/run a5-network1`. Network1 tests the merge recorded by
 automatic CI for this PR head. A clean advance of `main` keeps that snapshot
 valid. A merge conflict with current `main` blocks a new request.
-PR Checks shows the result and job-log link under `ci/run/a3-network1`.
+PR Checks links results and logs under `ci/run/a3-network1` or `ci/run/a5-network1`.
 A5 UT and onboard scene tests run through automatic PR CI on affected changes.
-The A5 comment command is disabled.
+The general `/run a5` command is disabled.
 
 See [PR hardware test commands](ci/pr-commands.md) for permissions and recovery.
 

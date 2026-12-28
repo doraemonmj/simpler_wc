@@ -5,9 +5,10 @@ On an open PR targeting this repository's `main`, post one command:
 | Command | Hardware tests | Aggregate check |
 | ------- | -------------- | --------------- |
 | `/run a3-network1` or `/run-a3-network1` | Daily's A3 two-machine Network1 suite | `ci/run/a3-network1` |
+| `/run a5-network1` or `/run-a5-network1` | [A5 two-machine Direct MPI peer reads](../ci.md#multi-machine-network1-jobs) | `ci/run/a5-network1` |
 
 A5 UT and onboard scene tests run in automatic PR CI on affected changes.
-The A5 comment command is disabled. Its UT and onboard workflows share
+The general `/run a5` command stays disabled. Its UT and onboard workflows share
 the same revision checks as Network1 when called from the command workflow.
 Automatic PR CI uses the merge from its own event. Daily uses the revision
 selected for that run. Neither passes a command PR number to the test jobs.
