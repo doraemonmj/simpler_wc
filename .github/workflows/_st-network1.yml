@@ -78,6 +78,18 @@ jobs:
           CI_CHECKED_MAIN: ${{ inputs.checked_main }}
         run: python3 -I .ci-command/.github/scripts/ci_control.py preflight
 
+      - name: Check fork runner connectivity and queue access
+        run: |
+          set -eu
+          for var in NETWORK1_LOCAL_IP NETWORK1_REMOTE_HOST NETWORK1_REMOTE_USER NETWORK1_REMOTE_STAGING_ROOT; do
+            echo "::add-mask::${!var}"
+          done
+          for k in HTTP_PROXY HTTPS_PROXY NO_PROXY; do if [[ -n "${!k:-}" ]]; then echo "$k configured"; fi; done
+          pto-auth-proxy status | sed -E 's#(https?|socks5)://[^ ]+#redacted#g' || true
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes "$NETWORK1_REMOTE_USER@$NETWORK1_REMOTE_HOST" 'pto-auth-proxy status' | sed -E 's#(https?|socks5)://[^ ]+#redacted#g' || true
+          echo 'GIT_HTTP_LOW_SPEED_LIMIT=1' >> "$GITHUB_ENV"
+          echo 'GIT_HTTP_LOW_SPEED_TIME=12' >> "$GITHUB_ENV"
+
       - name: Checkout target
         id: checkout
         uses: actions/checkout@v5
@@ -210,6 +222,10 @@ jobs:
             printf '%s=%s\n' "$key" "${!key-}" >> "$GITHUB_ENV"
           done
 
+          if [[ "${{ inputs.platform }}" == a5 ]]; then
+            echo "NETWORK1_LOCAL_DEVICES=${NETWORK1_LOCAL_DEVICES%%,*}" >> "$GITHUB_ENV"
+            echo "NETWORK1_REMOTE_DEVICES=${NETWORK1_REMOTE_DEVICES%%,*}" >> "$GITHUB_ENV"
+          fi
           echo "network1 machine=${NETWORK1_MACHINE} ip=${NETWORK1_LOCAL_IP:-unset} devices=${NETWORK1_LOCAL_DEVICES}"
           echo "network1 peer=${NETWORK1_REMOTE_MACHINE} host=${NETWORK1_REMOTE_HOST}:${NETWORK1_REMOTE_SSH_PORT} devices=${NETWORK1_REMOTE_DEVICES}"
 

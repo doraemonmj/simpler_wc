@@ -159,13 +159,14 @@ def test_mpi_same_domain_peer_network1(
     ):
         handle = worker.register(chip)
         worker.init()
-        verify_l2_transport(worker, "mpi", 2)
+        transport = verify_l2_transport(worker, "mpi", 2)
         _exercise_peer_reads(worker, handle, submissions, network_host=host)
 
     reports = _check_cleanup(capfd, ("L3", "L2", "L2"))
     # Emit only after both rounds of peer reads and all three ranks have been checked.
     receipt = {
         "case": "test_mpi_same_domain_peer_network1",
+        "transport": transport,
         "first": submissions[0],
         "second": submissions[1],
         "cleanup": {str(r["rank"]): r["cleanup"] for r in reports},
